@@ -84,7 +84,7 @@ export function PanelScreen({ route, navigation }: any) {
           <View style={styles.back} />
         </View>
         <View style={{ padding: 20, gap: 12 }}>
-          <Text style={[typeScale.small, { color: p.ink2 }]}>插件面板是网页，需要在 App 里打开它。把手机网页版入口链接粘进来一次，之后都记住。公网地址要把 Basic 账号写在前面：https://账号:密码@bot.xsdota.com/</Text>
+          <Text style={[typeScale.small, { color: p.ink2 }]}>插件面板是网页，需要在 App 里打开它。把手机网页版入口链接粘进来一次，之后都记住。公网地址要把 Basic 账号写在前面：https://账号:密码@手机入口域名/</Text>
           <TextInput value={draft} onChangeText={setDraft} placeholder="http://192.168.31.x:8099/?k=…"
             placeholderTextColor={p.ink3} autoCapitalize="none" autoCorrect={false} multiline
             style={[styles.input, { color: p.ink, borderColor: p.line2, backgroundColor: p.card }]} />
