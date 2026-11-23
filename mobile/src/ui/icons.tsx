@@ -58,6 +58,20 @@ export function PeopleIcon({ size = 20, color }: IconProps) {
     h(Path, { d: 'M2 16.5c.6-2.8 2.8-4.5 5.5-4.5s4.9 1.7 5.5 4.5' }),
     h(Path, { d: 'M13 4.3a3 3 0 0 1 0 5.4M15 12.4c1.6.6 2.6 2 3 4.1' }))
 }
+export function CompassIcon({ size = 20, color }: IconProps) {
+  const { p } = useTheme()
+  const c = use(color, p.ink2)
+  return h(Svg, { width: size, height: size, viewBox: '0 0 20 20', fill: 'none', stroke: c, strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' },
+    h(Circle, { cx: 10, cy: 10, r: 7.2 }),
+    h(Path, { d: 'M12.9 7.1l-1.6 4.2-4.2 1.6 1.6-4.2z' }))
+}
+export function PersonIcon({ size = 20, color }: IconProps) {
+  const { p } = useTheme()
+  const c = use(color, p.ink2)
+  return h(Svg, { width: size, height: size, viewBox: '0 0 20 20', fill: 'none', stroke: c, strokeWidth: 1.5, strokeLinecap: 'round' },
+    h(Circle, { cx: 10, cy: 6.8, r: 3.2 }),
+    h(Path, { d: 'M3.8 16.5c.8-3 3.2-4.8 6.2-4.8s5.4 1.8 6.2 4.8' }))
+}
 export function UnreadIcon({ size = 20, color }: IconProps) {
   const { p } = useTheme()
   const c = use(color, p.ink2)

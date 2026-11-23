@@ -36,10 +36,12 @@ export async function loadIdentity(): Promise<PhoneIdentity> {
 }
 
 // The computer list is the one record of paired computers; the active one is
-// the one the app links to.
+// the one the app links to. A record whose Server address is empty or malformed
+// cannot open a socket, so it is skipped here instead of crashing the link.
 export async function loadComputer(): Promise<SavedComputer | undefined> {
   const { activeId, computers } = await listComputers()
-  return computers.find(item => item.hostDeviceId === activeId) ?? computers[0]
+  const usable = computers.filter(item => typeof item.server === 'string' && /^wss?:\/\/[^\s]+$/i.test(item.server))
+  return usable.find(item => item.hostDeviceId === activeId) ?? usable[0]
 }
 
 async function readLegacy(): Promise<SavedComputer | undefined> {
