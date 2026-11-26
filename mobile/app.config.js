@@ -19,6 +19,7 @@ module.exports = ({ config }) => ({
   ...config,
   version,
   android: { ...config.android, versionCode: versionCode(version) },
+  harmony: { ...config.harmony, versionCode: versionCode(version) },
   ios: {
     ...config.ios,
     buildNumber: (process.env.DS_BOT_IOS_BUILD_NUMBER ?? version).trim(),

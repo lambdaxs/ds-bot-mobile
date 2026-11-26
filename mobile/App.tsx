@@ -6,7 +6,7 @@ import { ActivityIndicator, Linking, Platform, Text, useColorScheme, View } from
 import { enableFreeze } from 'react-native-screens'
 import { takePairingFragment } from './src/team/pair-fragment.ts'
 import { GestureHandlerRootView } from 'react-native-gesture-handler'
-import { KeyboardProvider } from 'react-native-keyboard-controller'
+import { KeyboardProvider } from './src/ui/keyboard'
 import { DefaultTheme, NavigationContainer, type NavigationState } from '@react-navigation/native'
 import { setLang } from './src/ui/i18n.ts'
 import { SafeAreaProvider } from 'react-native-safe-area-context'

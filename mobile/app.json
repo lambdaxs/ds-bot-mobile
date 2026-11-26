@@ -2,6 +2,31 @@
   "expo": {
     "name": "DS Bot 手机版",
     "slug": "dsbot",
+    "platforms": [
+      "ios",
+      "android",
+      "web",
+      "harmony"
+    ],
+    "harmony": {
+      "bundleName": "com.xiaos.dsbot",
+      "deviceTypes": [
+        "phone",
+        "tablet"
+      ],
+      "permissions": [
+        {
+          "name": "ohos.permission.CAMERA",
+          "reason": "$string:expo_harmony_ability_desc",
+          "usedScene": {
+            "abilities": [
+              "EntryAbility"
+            ],
+            "when": "inuse"
+          }
+        }
+      ]
+    },
     "web": {
       "bundler": "metro",
       "output": "single",
@@ -11,7 +36,8 @@
       "favicon": "./assets/icon.png"
     },
     "experiments": {
-      "baseUrl": "/web"
+      "baseUrl": "/web",
+      "outOfTreePlatforms": true
     },
     "orientation": "default",
     "icon": "./assets/icon.png",
@@ -72,7 +98,20 @@
             "usesCleartextTraffic": true
           }
         }
-      ]
+      ],
+      "@expo-harmony/expo-secure-store",
+      [
+        "@expo-harmony/expo-audio",
+        {
+          "enableBackgroundPlayback": true,
+          "recordAudio": false
+        }
+      ],
+      "@expo-harmony/expo-clipboard",
+      "@expo-harmony/expo-sharing",
+      "@expo-harmony/expo-status-bar",
+      "@expo-harmony/expo-system-ui",
+      "@expo-harmony/prebuild-config"
     ]
   }
 }
