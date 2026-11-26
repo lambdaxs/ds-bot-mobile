@@ -111,6 +111,18 @@
       "@expo-harmony/expo-sharing",
       "@expo-harmony/expo-status-bar",
       "@expo-harmony/expo-system-ui",
+      [
+        "@expo-harmony/expo-build-properties",
+        {
+          "harmony": {
+            "compatibleSdkVersion": 21,
+            "abiFilters": [
+              "arm64-v8a"
+            ]
+          }
+        }
+      ],
+      "./plugins/harmony-normalized-ohmurl.js",
       "@expo-harmony/prebuild-config"
     ]
   }
