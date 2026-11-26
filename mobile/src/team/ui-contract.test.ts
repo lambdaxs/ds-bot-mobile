@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { cleanPreview, handoffTitleOf, relayReplyText, roundEventText, settledQuestionPicks, stripLongNote } from '../screens/chat/settled.ts'
-import { setLang, weekdayShort } from '../ui/i18n.ts'
+import { setLang, listTime, weekdayShort } from '../ui/i18n.ts'
 import { workPhrase } from '../ui/phrases.ts'
 
 test('settledQuestionPicks preserves option letters and custom slot from host answer item', () => {
@@ -70,5 +70,14 @@ test('stripLongNote preserves leading indentation and relayReplyText decodes arc
   assert.equal(relayReplyText({ kind: 'paused', idle: true, name: 'Beacon', names: ['Coder'], count: 6 }), 'Beacon、Coder 来回 6 次没有进展，先停下了。你发言后继续')
   assert.equal(cleanPreview('[Browser handoff] verification — 完成 GitHub 两步验证\nAnswer: done'), '需要验证 · 完成 GitHub 两步验证')
   assert.equal(cleanPreview('[Answer to question card] 从哪里开始?\nAnswer: 读 AGENTS.md'), '读 AGENTS.md')
+  assert.equal(cleanPreview('**成片**: `data/20260418/` — 查看 [说明](https://example.com)'), '成片: data/20260418/ — 查看 说明')
+  assert.equal(cleanPreview('### 日报摘要\n> 已同步到飞书'), '日报摘要 已同步到飞书')
+
+  const now = new Date(2026, 10, 24, 18, 30, 0).getTime()
+  assert.equal(listTime(new Date(2026, 10, 24, 9, 5, 0).getTime(), now), '09:05')
+  assert.equal(listTime(new Date(2026, 10, 23, 21, 0, 0).getTime(), now), '昨天')
+  assert.equal(listTime(new Date(2026, 10, 20, 12, 0, 0).getTime(), now), '11/20')
+  setLang('en')
+  assert.equal(listTime(new Date(2026, 10, 23, 21, 0, 0).getTime(), now), 'Yesterday')
   setLang('system')
 })

@@ -14,7 +14,7 @@ export interface ThemeMode {
 const DARK_INK = '#141414'
 const accentInk = (accent: string) =>
   (luminance(accent) + 0.05) ** 2 > 1.05 * (luminance(DARK_INK) + 0.05) ? DARK_INK : '#ffffff'
-const rgba = (hex: string, alpha: number) =>
+export const rgba = (hex: string, alpha: number) =>
   `rgba(${[1, 3, 5].map(index => parseInt(hex.slice(index, index + 2), 16)).join(',')},${alpha})`
 
 const inks = INKS as Record<string, string[]>

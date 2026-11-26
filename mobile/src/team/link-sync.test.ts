@@ -69,6 +69,7 @@ after(() => {
 
 function mountUseTeamLink(options: {
   onStateCall: (payload: { since?: number; live?: string }) => Promise<TeamState>
+  onChatCall?: (payload: { botId: string; cursor?: unknown; steps?: boolean }) => Promise<unknown>
   onCallBotState?: (endpoint: string, payload: unknown, state: unknown) => Promise<{ value: unknown; state?: TeamState }>
   onHelloCall?: () => Promise<{ api: number | null; capabilities: string[]; boot: string; seq: number }>
   onOpen?: (attempt: number) => void | Promise<void>
@@ -133,6 +134,7 @@ function mountUseTeamLink(options: {
     },
     callBot: async (_client: unknown, endpoint: string, payload: unknown) => {
       if (endpoint === 'state') return options.onStateCall(payload as { since?: number; live?: string })
+      if (endpoint === 'chat' && options.onChatCall) return options.onChatCall(payload as { botId: string; cursor?: unknown; steps?: boolean })
       if (endpoint === 'hello') return options.onHelloCall ? options.onHelloCall() : { api: 1, capabilities: [], boot: 'boot-1', seq: 0 }
       if (endpoint === 'notices') return { reset: false, notices: [] }
       return {}
@@ -444,4 +446,49 @@ test('useTeamLink reconnects at once when returning to foreground while disconne
   await new Promise(resolve => setTimeout(resolve, 20))
   assert.equal(opens, 3, 'returning to foreground while disconnected connects at once')
   assert.equal(h.render().online, true)
+})
+
+test('useTeamLink recovers lastAt and preview from the newest archived part when host reports lastAt: 0 after rollover', async (t) => {
+  const chatCalls: { botId: string; cursor?: unknown; steps?: boolean }[] = []
+  const h = mountUseTeamLink({
+    async onStateCall() {
+      return {
+        revision: 1,
+        liveKey: 'ok',
+        bots: [
+          {
+            id: 'b-bdt',
+            name: '包打听',
+            role: '情报',
+            sessionId: 's-rollover-fresh',
+            parts: ['s-old-0', 's-old-1'],
+            createdAt: 1792979405658,
+            lastAt: 0,
+            preview: '',
+          },
+        ],
+        questions: {},
+      }
+    },
+    async onChatCall(payload) {
+      chatCalls.push(payload)
+      return {
+        sessionId: 's-old-1',
+        items: [
+          { kind: 'user', time: 1795603212412, text: '调研 RNOH' },
+          { kind: 'bot', time: 1795603313039, text: '有，但不在 GitHub 上——框架主仓在 GitCode。' },
+        ],
+        cursor: { part: 0 },
+      }
+    },
+  })
+  t.after(h.cleanup)
+  h.render()
+  await new Promise(resolve => setTimeout(resolve, 30))
+
+  assert.equal(chatCalls.length, 1)
+  assert.deepEqual(chatCalls[0], { botId: 'b-bdt', cursor: { part: 1 }, steps: false })
+  const out = h.render()
+  assert.equal(out.team?.bots[0]?.lastAt, 1795603313039)
+  assert.equal(out.team?.bots[0]?.preview, '有，但不在 GitHub 上——框架主仓在 GitCode。')
 })

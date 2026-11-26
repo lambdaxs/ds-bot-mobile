@@ -1,14 +1,18 @@
 import 'react-native-gesture-handler'
 import { StatusBar } from 'expo-status-bar'
+import * as SystemUI from 'expo-system-ui'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ActivityIndicator, Linking, Platform, Text, useColorScheme, View } from 'react-native'
+import { enableFreeze } from 'react-native-screens'
 import { takePairingFragment } from './src/team/pair-fragment.ts'
 import { GestureHandlerRootView } from 'react-native-gesture-handler'
+import { KeyboardProvider } from 'react-native-keyboard-controller'
 import { DefaultTheme, NavigationContainer, type NavigationState } from '@react-navigation/native'
 import { setLang } from './src/ui/i18n.ts'
 import { SafeAreaProvider } from 'react-native-safe-area-context'
-import { loadComputer, loadIdentity, onPrefsChange, readPrefs, setActiveComputer, type PhoneIdentity, type SavedComputer } from './src/store.ts'
+import { listComputers, loadComputer, loadIdentity, onPrefsChange, readPrefs, setActiveComputer, type PhoneIdentity, type SavedComputer } from './src/store.ts'
 import { ComputersCtx, type ComputerActions } from './src/nav/computers.ts'
+import { parseDeepLink, type ChatDeepLink } from './src/nav/deep-link.ts'
 import { errorText } from './src/team/link.ts'
 import { loadSeen } from './src/team/seen.ts'
 import { DEMO, DemoProvider, TeamProvider, useTeam } from './src/team/context.tsx'
@@ -17,6 +21,10 @@ import { palette, ThemeContext, useTheme } from './src/ui/tokens.ts'
 import { Pair } from './src/screens/Pair.tsx'
 import ShellB from './src/nav/ShellB.tsx'
 import { BrowserSession } from './src/team/BrowserSession'
+
+// Freeze unfocused stack/tab screens on native so background lists do not re-render
+// during screen transitions or live chat updates.
+if (Platform.OS !== 'web') enableFreeze(true)
 
 // Colors follow the computer's prefs plus the phone's light/dark mode. The
 // local appearance pref overrides the system scheme.
@@ -54,15 +62,22 @@ function ThemeProvider({ children }: { children: React.ReactNode }) {
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>
 }
 
+interface PendingDeepLink { target: ChatDeepLink; nonce: number }
+
 // The navigator lives inside the palette provider so its container theme can
 // follow the computer's theme instead of flashing the default white.
-function ThemedShell({ lang }: { lang?: string }) {
+function ThemedShell({ lang, pendingLink, onConsumeLink }: { lang?: string; pendingLink?: PendingDeepLink | null; onConsumeLink?: (nonce: number) => void }) {
   const dark = useDark()
   // A language change re-mounts the navigator so every screen reads the new
   // strings; the saved navigation state keeps the user where they were.
   const navState = useRef<NavigationState | undefined>(undefined)
+  const [navReady, setNavReady] = useState(false)
+  useEffect(() => { setNavReady(false) }, [lang])
   const { team } = useTeam()
   const value = useMemo(() => ({ dark, p: palette(dark, team?.prefs?.theme, team?.prefs?.accent) }), [dark, team?.prefs?.theme, team?.prefs?.accent])
+  useEffect(() => {
+    if (Platform.OS !== 'web') void SystemUI.setBackgroundColorAsync(value.p.main).catch(() => {})
+  }, [value.p.main])
   const navTheme = useMemo(() => ({
     dark,
     colors: {
@@ -77,19 +92,19 @@ function ThemedShell({ lang }: { lang?: string }) {
   }), [dark, value])
   return (
     <ThemeContext.Provider value={value}>
-      <NavigationContainer key={lang} theme={navTheme} initialState={navState.current} onStateChange={state => { navState.current = state }}>
+      <NavigationContainer key={lang} theme={navTheme} initialState={navState.current} onReady={() => setNavReady(true)} onStateChange={state => { navState.current = state }}>
         <ErrorBoundary>
-          <ShellB />
+          <ShellB navReady={navReady} pendingLink={pendingLink} onConsumeLink={onConsumeLink} />
         </ErrorBoundary>
       </NavigationContainer>
     </ThemeContext.Provider>
   )
 }
 
-function Linked({ computer, identity, lang }: { computer: SavedComputer; identity: PhoneIdentity; lang?: string }) {
+function Linked({ computer, identity, lang, pendingLink, onConsumeLink }: { computer: SavedComputer; identity: PhoneIdentity; lang?: string; pendingLink?: PendingDeepLink | null; onConsumeLink?: (nonce: number) => void }) {
   return (
     <TeamProvider computer={computer} identity={identity}>
-      <ThemedShell lang={lang} />
+      <ThemedShell lang={lang} pendingLink={pendingLink} onConsumeLink={onConsumeLink} />
     </TeamProvider>
   )
 }
@@ -101,6 +116,8 @@ function Boot({ lang }: { lang?: string }) {
   const [bootError, setBootError] = useState<string | null>(null)
   const [adding, setAdding] = useState(false)
   const [offer, setOffer] = useState<string | null>(null)
+  const [pendingLink, setPendingLink] = useState<PendingDeepLink | null>(null)
+  const linkNonce = useRef(0)
   const [seenReady, setSeenReady] = useState(false)
 
   useEffect(() => {
@@ -111,9 +128,17 @@ function Boot({ lang }: { lang?: string }) {
       .catch(failure => setBootError(errorText(failure)))
   }, [])
 
-  // A pairing link opened from the system camera arrives on whatever screen is showing.
+  // Deep links opened from the system camera (pairing) or push notifications (chat jump)
+  // arrive on whatever screen is showing, both on cold start and warm resume.
   useEffect(() => {
-    const open = (url?: string | null) => { if (url?.startsWith('dsbot://pair')) { setOffer(url); setAdding(true) } }
+    const open = (url?: string | null) => {
+      const parsed = parseDeepLink(url)
+      if (parsed === null) return
+      if (parsed.type === 'pair') { setOffer(parsed.uri); setAdding(true); return }
+      setAdding(false)
+      setOffer(null)
+      setPendingLink({ target: parsed, nonce: ++linkNonce.current })
+    }
     if (Platform.OS === 'web') {
       const uri = takePairingFragment(window.location, window.history)
       if (uri !== undefined) { setOffer(uri); setAdding(true) }
@@ -124,6 +149,27 @@ function Boot({ lang }: { lang?: string }) {
     return () => subscription.remove()
   }, [])
 
+  // If a chat deep link names another paired computer via ?host=<hostDeviceId>, switch to it first.
+  useEffect(() => {
+    const targetHost = pendingLink?.target.host
+    if (!targetHost || computer === undefined || computer === null || computer.hostDeviceId === targetHost) return
+    let cancelled = false
+    void listComputers().then(({ computers }) => {
+      if (cancelled) return
+      if (!computers.some(entry => entry.hostDeviceId === targetHost)) {
+        // Unknown host id: drop the host constraint so the current computer still handles the jump.
+        setPendingLink(current => (current?.nonce === pendingLink.nonce ? { ...current, target: { ...current.target, host: undefined } } : current))
+        return
+      }
+      return setActiveComputer(targetHost).then(loadComputer).then(next => { if (!cancelled && next) setComputer(next) })
+    }).catch(() => {})
+    return () => { cancelled = true }
+  }, [pendingLink, computer])
+
+  const consumeLink = useCallback((nonce: number) => {
+    setPendingLink(current => (current?.nonce === nonce ? null : current))
+  }, [])
+
   const actions = useMemo<ComputerActions>(() => ({
     add: () => setAdding(true),
     switchTo: id => void setActiveComputer(id).then(loadComputer).then(next => setComputer(next ?? null)),
@@ -132,28 +178,33 @@ function Boot({ lang }: { lang?: string }) {
   const paired = useCallback((next: SavedComputer) => { setAdding(false); setOffer(null); setComputer(next) }, [])
 
   if (DEMO && lang !== undefined && seenReady) {
-    return <ComputersCtx.Provider value={actions}><DemoProvider><ThemedShell lang={lang} /></DemoProvider></ComputersCtx.Provider>
+    return <ComputersCtx.Provider value={actions}><DemoProvider><ThemedShell lang={lang} pendingLink={pendingLink} onConsumeLink={consumeLink} /></DemoProvider></ComputersCtx.Provider>
   }
   if (bootError !== null) return <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: p.main }}><Text style={{ color: p.danger }}>{bootError}</Text></View>
   if (identity === null || computer === undefined || lang === undefined || !seenReady) return <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: p.main }}><ActivityIndicator color={p.accent} /></View>
   if (computer === null || adding) return <ThemeProvider><Pair identity={identity} offer={offer} onPaired={paired} onCancel={computer !== null ? () => { setAdding(false); setOffer(null) } : undefined} /></ThemeProvider>
-  return <ComputersCtx.Provider value={actions}><Linked computer={computer} identity={identity} lang={lang} /></ComputersCtx.Provider>
+  return <ComputersCtx.Provider value={actions}><Linked computer={computer} identity={identity} lang={lang} pendingLink={pendingLink} onConsumeLink={consumeLink} /></ComputersCtx.Provider>
 }
 
 export default function App() {
   const dark = useDark()
   const lang = useLang()
   const rootTheme = useMemo(() => ({ dark, p: palette(dark) }), [dark])
+  useEffect(() => {
+    if (Platform.OS !== 'web') void SystemUI.setBackgroundColorAsync(rootTheme.p.main).catch(() => {})
+  }, [rootTheme.p.main])
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
-      <SafeAreaProvider>
-        <ThemeContext.Provider value={rootTheme}>
-          <ErrorBoundary>
-            <BrowserSession><Boot lang={lang} /></BrowserSession>
-          </ErrorBoundary>
-        </ThemeContext.Provider>
-        <StatusBar style={dark ? 'light' : 'dark'} />
-      </SafeAreaProvider>
+      <KeyboardProvider>
+        <SafeAreaProvider>
+          <ThemeContext.Provider value={rootTheme}>
+            <ErrorBoundary>
+              <BrowserSession><Boot lang={lang} /></BrowserSession>
+            </ErrorBoundary>
+          </ThemeContext.Provider>
+          <StatusBar style={dark ? 'light' : 'dark'} />
+        </SafeAreaProvider>
+      </KeyboardProvider>
     </GestureHandlerRootView>
   )
 }

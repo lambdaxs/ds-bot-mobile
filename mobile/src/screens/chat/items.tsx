@@ -86,8 +86,9 @@ const dataUri = (value: unknown) => `data:${(value as { mime?: string })?.mime ?
 // One displayItems row (parts.js). Bubbles: radius 18, padding 7×12, Bot on the
 // theme's bubble color, the user on user/userInk. `prefs.width` caps the Bot
 // bubble at min(width%, 100% - 40); flat layout draws Bot text full width.
-export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessionId, open, onToggle, onLongPress, onOpenFile, onSaveFile, onRetry, stamp, author, admin }: { item: ChatItem; p: Palette; flat: boolean; maxWidth: number | string; inRoom: boolean; sessionId?: string; open?: boolean; onToggle?: () => void; stamp?: string; author?: Bot; admin?: boolean; onLongPress?: (text: string) => void; onOpenFile?: (file: FileRef) => void; onSaveFile?: (file: FileRef) => void; onRetry?: (localId: string, discard?: boolean) => void }) {
+export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessionId, open, onToggle, onLongPress, onOpenFile, onSaveFile, onRetry, stamp, author, admin, speaking }: { item: ChatItem; p: Palette; flat: boolean; maxWidth: number | string; inRoom: boolean; sessionId?: string; open?: boolean; onToggle?: () => void; stamp?: string; author?: Bot; admin?: boolean; speaking?: boolean; onLongPress?: (text: string) => void; onOpenFile?: (file: FileRef) => void; onSaveFile?: (file: FileRef) => void; onRetry?: (localId: string, discard?: boolean) => void }) {
   const { dark } = useTheme()
+  const numericMaxWidth = typeof maxWidth === 'number' ? maxWidth : undefined
   const rowSessionId = item.sessionId ?? sessionId
   const authorBotId = item.botId ?? author?.id
   const wholeFile = item.file?.attachmentId !== undefined ? item.file : item.whole?.file?.attachmentId !== undefined ? item.whole.file : undefined
@@ -246,7 +247,7 @@ export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessio
       <Pressable onLongPress={longPress} onPress={item.local === 'failed' && item.localId !== undefined ? () => onRetry?.(item.localId!) : undefined}
         style={[styles.bubble, styles.userBubble, { backgroundColor: p.user, maxWidth, width: wide ? maxWidth : undefined, opacity: item.local === 'sending' ? 0.7 : 1 },
           photosOnly ? { backgroundColor: 'transparent', paddingHorizontal: 0, paddingVertical: 0 } : null]}>
-        {item.text ? <Markdown text={item.text} p={p} textColor={p.userInk} bg={p.user} sessionId={rowSessionId} botId={authorBotId} /> : null}
+        {item.text ? <Markdown text={item.text} p={p} textColor={p.userInk} bg={p.user} sessionId={rowSessionId} botId={authorBotId} maxWidth={numericMaxWidth} /> : null}
         {chips}
         {item.localImages !== undefined && item.localImages.length > 0
           ? <LocalImages uris={item.localImages} />
@@ -293,8 +294,8 @@ export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessio
           {bodyTexts.map((partText, bi) => {
             const last = bi === bodyTexts.length - 1
             return (
-              <View key={bi} style={[styles.bubble, { backgroundColor: p.bubble, alignSelf: hasBlockContent(partText) || (last && hasImages) ? 'stretch' : 'flex-start', maxWidth: '100%' }]}>
-                <Markdown text={partText} p={p} textColor={p.ink} bg={p.bubble} sessionId={rowSessionId} botId={authorBotId} />
+              <View key={bi} style={[styles.bubble, { backgroundColor: p.bubble, alignSelf: hasBlockContent(partText) || (last && hasImages) ? 'stretch' : 'flex-start', maxWidth: '100%' }, speaking === true && { borderColor: p.accent, borderWidth: 1.5 }]}>
+                <Markdown text={partText} p={p} textColor={p.ink} bg={p.bubble} sessionId={rowSessionId} botId={authorBotId} maxWidth={numericMaxWidth} />
                 {last && hasImages ? <ImageGrid refs={item.imageRefs!} sessionId={rowSessionId!} p={p} /> : null}
                 {last ? chips : null}
                 {last ? fullMessageLink : null}
@@ -316,9 +317,9 @@ export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessio
   const wide = bodyTexts.some(hasBlockContent) || hasImages
   if (flat) {
     return (
-      <Pressable onLongPress={longPress} style={{ alignSelf: 'stretch', marginVertical: 4 }}>
+      <Pressable onLongPress={longPress} style={[{ alignSelf: 'stretch', marginVertical: 4 }, speaking === true && { borderLeftWidth: 3, borderLeftColor: p.accent, paddingLeft: 10 }]}>
         {name}
-        {bodyTexts.length > 0 ? <Markdown text={bodyJoined} p={p} textColor={p.ink} bg={p.main} sessionId={rowSessionId} botId={authorBotId} /> : null}
+        {bodyTexts.length > 0 ? <Markdown text={bodyJoined} p={p} textColor={p.ink} bg={p.main} sessionId={rowSessionId} botId={authorBotId} maxWidth={numericMaxWidth} /> : null}
         {hasImages ? <ImageGrid refs={item.imageRefs!} sessionId={rowSessionId!} p={p} /> : null}
         {chips}
         {fullMessageLink}
@@ -329,8 +330,8 @@ export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessio
   return (
     <Pressable onLongPress={longPress} style={{ alignSelf: 'flex-start', maxWidth, width: wide ? maxWidth : undefined }}>
       {name}
-      <View style={[styles.bubble, { backgroundColor: p.bubble, maxWidth: '100%' }]}>
-        {bodyTexts.length > 0 ? <Markdown text={bodyJoined} p={p} textColor={p.ink} bg={p.bubble} sessionId={rowSessionId} botId={authorBotId} /> : null}
+      <View style={[styles.bubble, { backgroundColor: p.bubble, maxWidth: '100%' }, speaking === true && { borderColor: p.accent, borderWidth: 1.5 }]}>
+        {bodyTexts.length > 0 ? <Markdown text={bodyJoined} p={p} textColor={p.ink} bg={p.bubble} sessionId={rowSessionId} botId={authorBotId} maxWidth={numericMaxWidth} /> : null}
         {hasImages ? <ImageGrid refs={item.imageRefs!} sessionId={rowSessionId!} p={p} /> : null}
         {chips}
         {fullMessageLink}
@@ -396,7 +397,7 @@ function ImageGrid({ refs, sessionId, p }: { refs: ImageRef[]; sessionId: string
 export function PhotoViewer({ open, onClose }: { open: { sessionId: string; refs: ImageRef[]; index: number } | null; onClose: () => void }) {
   const insets = useSafeAreaInsets()
   const width = Dimensions.get('window').width
-  const [at, setAt] = useState(0)
+  const [at, setAt] = useState(open?.index ?? 0)
   useEffect(() => { if (open !== null) setAt(open.index) }, [open])
   const refs = open?.refs ?? []
   const states = useImages(open?.sessionId ?? '', refs)
@@ -486,11 +487,48 @@ function useOriginal(sessionId: string, ref: ImageRef | undefined): string | und
 
 // The bottom sheet a long-press opens: copy the source text or read it in a
 // selectable page. ChatView mounts one of each for the whole conversation.
-export function Actions({ visible, text, p, onClose, onSelect }: { visible: boolean; text: string; p: Palette; onClose: () => void; onSelect: () => void }) {
+export function Actions({
+  visible,
+  text,
+  p,
+  onClose,
+  onSelect,
+  canSpeak = false,
+  isSpeakingThis = false,
+  onSpeak,
+  onStopSpeak,
+}: {
+  visible: boolean
+  text: string
+  p: Palette
+  onClose: () => void
+  onSelect: () => void
+  canSpeak?: boolean
+  isSpeakingThis?: boolean
+  onSpeak?: () => void
+  onStopSpeak?: () => void
+}) {
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <Pressable style={styles.scrim} onPress={onClose}>
         <View style={[styles.sheet, { backgroundColor: p.card, borderColor: p.line }]}>
+          {isSpeakingThis && onStopSpeak ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => { onStopSpeak(); onClose() }}
+              style={({ pressed }) => [styles.sheetRow, { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: p.line }, pressed && { backgroundColor: p.hover }]}
+            >
+              <Text style={[typeScale.settingsRow, { color: p.danger, fontWeight: '600' }]}>停止朗读</Text>
+            </Pressable>
+          ) : canSpeak && onSpeak ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => { onSpeak(); onClose() }}
+              style={({ pressed }) => [styles.sheetRow, { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: p.line }, pressed && { backgroundColor: p.hover }]}
+            >
+              <Text style={[typeScale.settingsRow, { color: p.accent, fontWeight: '600' }]}>朗读语音</Text>
+            </Pressable>
+          ) : null}
           <Pressable accessibilityRole="button" onPress={async () => { await Clipboard.setStringAsync(text); onClose() }} style={({ pressed }) => [styles.sheetRow, pressed && { backgroundColor: p.hover }]}>
             <Text style={[typeScale.settingsRow, { color: p.ink }]}>{t('Copy')}</Text>
           </Pressable>

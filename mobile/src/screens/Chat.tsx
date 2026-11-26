@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { ActivityIndicator, Dimensions, FlatList, KeyboardAvoidingView, Linking, Modal, Pressable, StyleSheet, Text, View, ScrollView, type ListRenderItem } from 'react-native'
+import { ActivityIndicator, Dimensions, FlatList, Linking, Modal, Platform, Pressable, StyleSheet, Text, TextInput, View, ScrollView, type ListRenderItem } from 'react-native'
+import { KeyboardAvoidingView } from 'react-native-keyboard-controller'
 import { useIsFocused, useNavigation } from '@react-navigation/native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics'
@@ -12,15 +13,18 @@ import { useTeam } from '../team/context.tsx'
 import { markSeen } from '../team/seen.ts'
 import { messageClock, t } from '../ui/i18n.ts'
 import { ErrorBoundary } from '../ui/error-boundary.tsx'
-import { shadow, useTheme } from '../ui/tokens.ts'
+import { rgba, shadow, useTheme } from '../ui/tokens.ts'
 import { Avatar, RoomAvatar } from '../ui/marks.tsx'
-import { ArrowDownIcon, FishLogo } from '../ui/icons.tsx'
+import { ArrowDownIcon, ChevronDownIcon, ChevronUpIcon, CloseIcon, FishLogo, SearchIcon } from '../ui/icons.tsx'
 import { workPhrase } from '../ui/phrases.ts'
 import { ActionRow, Dock } from './chat/dock.tsx'
 import { learningForChat } from './chat/learning.ts'
-import { Composer, type Photo } from './chat/composer.tsx'
+import { Composer, type ComposerCommand, type ComposerMention, type Photo } from './chat/composer.tsx'
 import { Actions, Item, keysOf, PhotoViewer, PhotoViewerCtx, type ChatItem, type FileRef, type ImageRef } from './chat/items.tsx'
 import { bumpMarkdownImageCache } from './chat/markdown.tsx'
+import { TtsBar } from './chat/TtsBar.tsx'
+import { speakMessage, stopTts, useTtsState } from './chat/tts-store.ts'
+import { cleanTextForTts } from './chat/tts-text.ts'
 
 // Feed events refresh the chat as things happen; the poll only catches what a
 // dropped event missed, so it runs rarely.
@@ -32,6 +36,35 @@ const KEYBOARD_GAP = 6
 interface ChatPage { sessionId?: string; items: ChatItem[]; cursor: unknown }
 interface Row { item: ChatItem; key: string; stamp?: string }
 
+const EMPTY_BOTS_MAP = new Map<string, Bot>()
+const rowKey = (row: Row) => row.key
+
+function hasComplexFields(item: ChatItem): boolean {
+  return item.imageRefs !== undefined || item.files !== undefined || item.file !== undefined
+    || item.whole !== undefined || item.view !== undefined || item.views !== undefined
+    || item.question !== undefined || item.questions !== undefined || item.handoff !== undefined
+    || item.reply !== undefined || item.answers !== undefined || item.tools !== undefined
+    || item.texts !== undefined || item.localImages !== undefined
+}
+
+function sameItem(a: ChatItem, b: ChatItem): boolean {
+  if (a === b) return true
+  if (a.kind !== b.kind || a.id !== b.id || a.seq !== b.seq || a.time !== b.time
+    || a.text !== b.text || a.name !== b.name || a.botId !== b.botId || a.sessionId !== b.sessionId
+    || a.event !== b.event || a.code !== b.code || a.role !== b.role || a.turn !== b.turn
+    || a.images !== b.images || a.via !== b.via || a.closed !== b.closed || a.ms !== b.ms
+    || a.live !== b.live || a.local !== b.local || a.localId !== b.localId
+    || a.length !== b.length || a.title !== b.title) return false
+  if (!hasComplexFields(a) && !hasComplexFields(b)) return true
+  return JSON.stringify(a) === JSON.stringify(b)
+}
+
+function sameCursor(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (a == null || b == null || typeof a !== 'object' || typeof b !== 'object') return false
+  return JSON.stringify(a) === JSON.stringify(b)
+}
+
 // A refreshed page reuses the item objects that did not change, so the memoized
 // rows keep their identity and only new or changed rows render again.
 function keepSame(prev: ChatItem[], next: ChatItem[]): ChatItem[] {
@@ -41,7 +74,7 @@ function keepSame(prev: ChatItem[], next: ChatItem[]): ChatItem[] {
   let same = prev.length === next.length
   const merged = next.map((item, index) => {
     const old = known.get(nextKeys[index])
-    if (old !== undefined && JSON.stringify(old) === JSON.stringify(item)) { if (prev[index] !== old) same = false; return old }
+    if (old !== undefined && sameItem(old, item)) { if (prev[index] !== old) same = false; return old }
     same = false
     return item
   })
@@ -95,7 +128,10 @@ export function prefetchChat(call: (endpoint: string, payload?: unknown) => Prom
   if (pages.has(key) || reads.has(key)) return
   const read = readChat(call, target.kind, target.id)
   reads.set(key, read)
-  read.catch(() => {}).finally(() => { if (reads.get(key) === read) setTimeout(() => reads.delete(key), 5000) })
+  void read.then(
+    page => { if (!pages.has(key)) pages.keep(key, key, { page, older: [], cursor: page.cursor }) },
+    () => {},
+  ).finally(() => { if (reads.get(key) === read) setTimeout(() => reads.delete(key), 5000) })
 }
 
 // Messages the phone sent that the chat has not shown back yet, per chat. They live
@@ -121,9 +157,10 @@ const sameMessage = (item: ChatItem, sent: ChatItem) =>
 // The shared chat body for both shells: an inverted list (newest at the bottom, older
 // pages load as it scrolls up), the pending dock and the composer. `header` is the
 // shell's own (back row or pill).
-export function ChatView({ bot, room, agent, header, onMissing }: { bot?: Bot; room?: Room; agent?: Agent; header: React.ReactNode; onMissing?: () => void }) {
+export function ChatView({ bot, room, agent, header, onMissing, searchOpen, onSearchOpenChange }: { bot?: Bot; room?: Room; agent?: Agent; header: React.ReactNode; onMissing?: () => void; searchOpen?: boolean; onSearchOpenChange?: (open: boolean) => void }) {
   const navigation = useNavigation<any>()
-  const { team, call, refresh: refreshTeam, computer, hello } = useTeam()
+  const { team, call, refresh: refreshTeam, computer, identity, hello } = useTeam()
+  const tts = useTtsState()
   const { p, dark } = useTheme()
   const insets = useSafeAreaInsets()
   const kind: ChatKind = room !== undefined ? 'room' : agent !== undefined ? 'agent' : 'bot'
@@ -140,6 +177,42 @@ export function ChatView({ bot, room, agent, header, onMissing }: { bot?: Bot; r
   const history = useRef(createChatHistory(cached?.cursor, room === undefined ? undefined : roomHeadPart(cached?.page.cursor)))
   const [gone, setGone] = useState(false)
   const [openSteps, setOpenSteps] = useState<Record<string, boolean>>({})
+  // Defer non-essential work (background refresh on cache hit, markSeen, team sync,
+  // heavy dock) until the push transition finishes so the slide stays smooth.
+  const [settled, setSettled] = useState(Platform.OS === 'web')
+  const settledRef = useRef(settled)
+  settledRef.current = settled
+  const settledGate = useRef<{ promise: Promise<void>; resolve: () => void } | null>(null)
+  if (settledGate.current === null) {
+    if (Platform.OS === 'web') {
+      settledGate.current = { promise: Promise.resolve(), resolve: () => {} }
+    } else {
+      let resolve = () => {}
+      const promise = new Promise<void>(res => { resolve = res })
+      settledGate.current = { promise, resolve }
+    }
+  }
+  useEffect(() => {
+    if (Platform.OS === 'web') return
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      settledGate.current?.resolve()
+      setSettled(true)
+    }
+    const unsub = typeof navigation?.addListener === 'function'
+      ? navigation.addListener('transitionEnd', (event: { data?: { closing?: boolean } }) => {
+          if (event?.data?.closing !== true) finish()
+        })
+      : undefined
+    const fallback = setTimeout(finish, 300)
+    return () => {
+      done = true
+      unsub?.()
+      clearTimeout(fallback)
+    }
+  }, [navigation])
   // A failed load clears itself on the next good one.
   const [loadError, setLoadError] = useState<string | null>(null)
   const [loadingOlder, setLoadingOlder] = useState(false)
@@ -193,13 +266,19 @@ export function ChatView({ bot, room, agent, header, onMissing }: { bot?: Bot; r
         const resetHistory = refreshed !== history.current
         history.current = refreshed
         if (resetHistory) setLoadingOlder(false)
-        setPageState(prev => ({
-          key: chatKey,
-          older: prev.key === chatKey && !resetHistory ? prev.older : [],
-          page: prev.key === chatKey && prev.page !== null && prev.page.sessionId === next.sessionId
-            ? { ...next, items: keepSame(prev.page.items, next.items) }
-            : next,
-        }))
+        setPageState(prev => {
+          const sameKey = prev.key === chatKey
+          const sameSession = sameKey && prev.page !== null && prev.page.sessionId === next.sessionId
+          const items = sameSession ? keepSame(prev.page!.items, next.items) : next.items
+          if (sameSession && !resetHistory && items === prev.page!.items && sameCursor(prev.page!.cursor, next.cursor)) {
+            return prev
+          }
+          return {
+            key: chatKey,
+            older: sameKey && !resetHistory ? prev.older : [],
+            page: sameSession ? { ...next, items } : next,
+          }
+        })
         setLoadError(null)
       }
     } catch (failure) {
@@ -220,7 +299,11 @@ export function ChatView({ bot, room, agent, header, onMissing }: { bot?: Bot; r
   useEffect(() => {
     const gen = ++generation.current
     const kept = pages.get(chatKey)
-    setPageState({ key: chatKey, page: kept?.page ?? null, older: kept?.older ?? [] })
+    const nextPage = kept?.page ?? null
+    const nextOlder = kept?.older ?? []
+    setPageState(prev => (prev.key === chatKey && prev.page === nextPage && prev.older === nextOlder
+      ? prev
+      : { key: chatKey, page: nextPage, older: nextOlder }))
     history.current = createChatHistory(kept?.cursor, room === undefined ? undefined : roomHeadPart(kept?.page.cursor))
     shownSession.current = kept?.page?.sessionId
     setLoadingOlder(false)
@@ -236,7 +319,15 @@ export function ChatView({ bot, room, agent, header, onMissing }: { bot?: Bot; r
       await refresh(gen)
       if (generation.current === gen) timer = setTimeout(() => void loop(), POLL_MS)
     }
-    void loop()
+    // Cold open starts fetching immediately; warm cache waits for the push transition
+    // to finish so the slide animation does not compete with a background refresh.
+    if (nextPage === null || settledRef.current) {
+      void loop()
+    } else {
+      void settledGate.current!.promise.then(() => {
+        if (generation.current === gen) void loop()
+      })
+    }
     return () => { clearTimeout(timer); if (generation.current === gen) generation.current += 1 }
   }, [refresh, chatKey])
 
@@ -316,7 +407,7 @@ export function ChatView({ bot, room, agent, header, onMissing }: { bot?: Bot; r
   const width = Math.min(100, Math.max(50, team?.prefs?.width ?? 80))
   const [chatWidth, setChatWidth] = useState(() => Math.max(0, Dimensions.get('window').width - 24))
   const [expandedKey, setExpandedKey] = useState<string | null>(null)
-  const [menuText, setMenuText] = useState<string | null>(null)
+  const [menuTarget, setMenuTarget] = useState<{ text: string; key: string; speaker?: string } | null>(null)
   const [readerText, setReaderText] = useState<string | null>(null)
   const [readerTitle, setReaderTitle] = useState<string | null>(null)
   const [fileError, setFileError] = useState<string | null>(null)
@@ -367,12 +458,12 @@ export function ChatView({ bot, room, agent, header, onMissing }: { bot?: Bot; r
     return max
   }, [bot?.lastAt, room?.lastAt, page?.items])
   useEffect(() => {
-    if (isFocused && hostId !== '' && id !== '' && (bot !== undefined || room !== undefined) && latestAt > 0) {
+    if (settled && isFocused && hostId !== '' && id !== '' && (bot !== undefined || room !== undefined) && latestAt > 0) {
       void markSeen(hostId, id, latestAt)
     }
-  }, [isFocused, hostId, id, bot !== undefined, room !== undefined, latestAt])
+  }, [settled, isFocused, hostId, id, bot !== undefined, room !== undefined, latestAt])
   // Back online after a drop or opening a chat: read what was missed and reconcile team pending state.
-  useEffect(() => { refreshTeam?.() }, [refreshTeam, chatKey])
+  useEffect(() => { if (settled) refreshTeam?.() }, [settled, refreshTeam, chatKey])
   const wasOnline = useRef(online)
   useEffect(() => {
     if (online && !wasOnline.current) { void refresh(generation.current); refreshTeam?.() }
@@ -436,14 +527,14 @@ export function ChatView({ bot, room, agent, header, onMissing }: { bot?: Bot; r
   }, [call])
   const latestKey = useRef(chatKey)
   latestKey.current = chatKey
-  const send = async (text: string, photos: Photo[]) => {
+  const send = useCallback(async (text: string, photos: Photo[]) => {
     const localId = `${Date.now()}-${Math.random().toString(36).slice(2)}`
     const entry: Outgoing = { item: { kind: 'user', text, local: 'sending', localId, time: Date.now(), ...(photos.length > 0 ? { localImages: photos.map(photo => photo.uri) } : {}) }, photos, sessionId, ...(agent !== undefined ? { agentId: agent.id } : {}) }
     setOutbox(chatKey, list => [...list, entry])
     // Once the new row is laid out, bring the latest messages into view.
     setTimeout(() => list.current?.scrollToOffset({ offset: 0, animated: true }), 60)
     void deliver(chatKey, entry)
-  }
+  }, [chatKey, sessionId, agent?.id, deliver])
   const retry = useCallback((localId: string, discard?: boolean) => {
     const entry = outboxOf(chatKey).find(o => o.item.localId === localId)
     if (entry === undefined) return
@@ -451,11 +542,11 @@ export function ChatView({ bot, room, agent, header, onMissing }: { bot?: Bot; r
     setLoadError(null)
     void deliver(chatKey, entry)
   }, [chatKey, deliver])
-  const stop = () => {
+  const stop = useCallback(() => {
     if (room !== undefined) void call('stop-room-work', { roomId: room.id }).catch(() => {})
     else if (bot !== undefined) void call('stop-chat', { botId: bot.id }).catch(() => {})
     else if (agent !== undefined) void call('stop-agent', { agentId: agent.id }).catch(() => {})
-  }
+  }, [call, room?.id, bot?.id, agent?.id])
 
   // Chronological rows (oldest first) with stable keys and the desktop's time stamps.
   const items = useMemo(() => [...older, ...(page?.items ?? [])], [page, older])
@@ -472,34 +563,157 @@ export function ChatView({ bot, room, agent, header, onMissing }: { bot?: Bot; r
     // Inverted list: index 0 sits at the bottom, so the newest row comes first.
     return all.map((item, index) => ({ item, key: keys[index], stamp: room !== undefined || item.local !== undefined ? undefined : stampOf(all, index) })).reverse()
   }, [items, pending, room !== undefined])
+  const inRoom = room !== undefined
   // Group rows show each member's name, color and mark; a team refresh that changes
   // none of these keeps the same map, so the rows are not drawn again.
-  const memberKey = JSON.stringify((team?.bots ?? []).map(entry => [entry.id, entry.name, entry.color, entry.avatar?.shape, entry.avatar?.imageRef ?? entry.avatar?.image?.length]))
-  const botsById = useMemo(() => new Map((team?.bots ?? []).map(entry => [entry.id, entry])), [memberKey])
-  const canStop = room !== undefined ? roomWork.length > 0 : running
-  const inRoom = room !== undefined
+  const memberKey = inRoom
+    ? JSON.stringify((team?.bots ?? []).map(entry => [entry.id, entry.name, entry.color, entry.avatar?.shape, entry.avatar?.imageRef ?? entry.avatar?.image?.length]))
+    : ''
+  const botsById = useMemo(() => (inRoom ? new Map((team?.bots ?? []).map(entry => [entry.id, entry])) : EMPTY_BOTS_MAP), [inRoom, memberKey])
+  const canStop = inRoom ? roomWork.length > 0 : running
   const admin = room?.admin
+
+  // In-chat search across currently loaded messages.
+  const [localSearchOpen, setLocalSearchOpen] = useState(false)
+  const isSearchOpen = searchOpen !== undefined ? searchOpen : localSearchOpen
+  const setSearch = useCallback((open: boolean) => {
+    setLocalSearchOpen(open)
+    onSearchOpenChange?.(open)
+  }, [onSearchOpenChange])
+  const [searchQuery, setSearchQuery] = useState('')
+  const [matchPos, setMatchPos] = useState(0)
+  useEffect(() => { if (!isSearchOpen) { setSearchQuery(''); setMatchPos(0) } }, [isSearchOpen])
+
+  const matchIndices = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    if (!isSearchOpen || q === '') return [] as number[]
+    const out: number[] = []
+    for (let i = 0; i < rows.length; i += 1) {
+      if (itemMatchesQuery(rows[i].item, q)) out.push(i)
+    }
+    return out
+  }, [isSearchOpen, searchQuery, rows])
+
+  const safeMatchPos = matchIndices.length === 0 ? 0 : Math.min(matchPos, matchIndices.length - 1)
+  const activeMatchRowIndex = matchIndices.length > 0 ? matchIndices[safeMatchPos] : -1
+  const activeMatchKey = activeMatchRowIndex >= 0 ? rows[activeMatchRowIndex]?.key ?? null : null
+
+  const jumpToMatch = useCallback((rowIndex: number) => {
+    if (rowIndex < 0 || rowIndex >= rows.length) return
+    list.current?.scrollToIndex({ index: rowIndex, animated: true, viewPosition: 0.45 })
+  }, [rows.length])
+
+  useEffect(() => {
+    setMatchPos(0)
+    if (matchIndices.length > 0) jumpToMatch(matchIndices[0])
+  }, [searchQuery])
+
+  const stepSearch = useCallback((delta: number) => {
+    if (matchIndices.length === 0) return
+    const next = (safeMatchPos + delta + matchIndices.length) % matchIndices.length
+    setMatchPos(next)
+    jumpToMatch(matchIndices[next])
+  }, [matchIndices, safeMatchPos, jumpToMatch])
+
+  // Group @mentions + slash quick commands & skills for Composer.
+  const mentions = useMemo<ComposerMention[] | undefined>(() => {
+    if (!inRoom || room === undefined) return undefined
+    const memberIds = room.members ?? []
+    const members = memberIds.map(memberId => botsById.get(memberId)).filter((b): b is Bot => b !== undefined)
+    return members.map(member => ({ id: member.id, name: member.name, role: member.role, bot: member }))
+  }, [inRoom, room?.members, botsById])
+
+  const commands = useMemo<ComposerCommand[]>(() => {
+    const out: ComposerCommand[] = [
+      { id: 'search', label: t('Search messages'), desc: t('Search in this chat'), onRun: () => setSearch(true) },
+    ]
+    if (bot !== undefined) {
+      out.push({ id: 'schedule', label: t('Schedules'), desc: t('Open schedules'), onRun: () => navigation.navigate('Schedules', { botId: bot.id, name: bot.name, sessionId: bot.sessionId }) })
+      if (team?.memory !== false) out.push({ id: 'memory', label: t('Memory'), desc: t('Open memory'), onRun: () => navigation.navigate('Memory', { id: bot.id, name: bot.name, group: false }) })
+      out.push({ id: 'folder', label: t('Folder'), desc: t('Open workspace folder'), onRun: () => navigation.navigate('Folder', { current: bot.workDir, onPick: 'bot', botId: bot.id }) })
+      if (bot.sessionId !== undefined) out.push({ id: 'side', label: t('Side chat'), desc: t('Open side chat'), onRun: () => navigation.navigate('Side', { bot, sessionId: bot.sessionId }) })
+    } else if (room !== undefined) {
+      if (team?.memory !== false) out.push({ id: 'memory', label: t('Memory'), desc: t('Open memory'), onRun: () => navigation.navigate('Memory', { id: room.id, name: room.name, group: true }) })
+      out.push({ id: 'folder', label: t('Folder'), desc: t('Open workspace folder'), onRun: () => navigation.navigate('Folder', { current: room.workDir, onPick: 'room', roomId: room.id }) })
+      out.push({ id: 'goal', label: t('Group details'), desc: t('Open group details'), onRun: () => navigation.navigate('GroupDetails', { roomId: room.id }) })
+    }
+    const enabled = bot?.capabilities ? new Set(bot.capabilities) : null
+    const skills = (team?.capabilities ?? []).filter(cap => cap.kind === 'skill')
+    const sorted = enabled ? [...skills].sort((a, b) => Number(enabled.has(b.name)) - Number(enabled.has(a.name))) : skills
+    for (const skill of sorted) {
+      if (out.some(c => c.id === skill.name)) continue
+      out.push({ id: skill.name, label: skill.name, desc: skill.description ?? t('Skill'), insert: `/${skill.name}` })
+    }
+    return out
+  }, [bot, room, team?.memory, team?.capabilities, navigation, setSearch])
+
+  const extraData = useMemo(
+    () => ({ openSteps, activeMatchKey, ttsStatus: tts.status, ttsKey: tts.chatKey === chatKey ? tts.messageKey : null }),
+    [openSteps, activeMatchKey, tts.status, tts.chatKey, tts.messageKey, chatKey],
+  )
 
   const renderRow = useCallback<ListRenderItem<Row>>(({ item: row }) => {
     const { item } = row
-    const skey = item.kind === 'steps' ? row.key : row.key
-    return (
-      <ErrorBoundary inline>
-        <Item stamp={row.stamp} author={inRoom && item.botId !== undefined ? botsById.get(item.botId) : undefined} admin={inRoom && item.botId !== undefined && item.botId === admin}
-          item={item} p={p} flat={flat} maxWidth={item.kind === 'bot' || item.kind === 'post' ? botMax : userMax} inRoom={inRoom} sessionId={sessionId}
-          onLongPress={setMenuText} onOpenFile={openFile} onSaveFile={saveFile} onRetry={retry} open={openSteps[skey]} onToggle={toggleOf(skey)} />
-      </ErrorBoundary>
+    const skey = row.key
+    const rowAuthor = inRoom && item.botId !== undefined ? botsById.get(item.botId) : undefined
+    const speakerName = rowAuthor?.name ?? item.name ?? bot?.name ?? room?.name ?? agent?.name
+    const isSpeakingRow = tts.status !== 'idle' && tts.chatKey === chatKey && tts.messageKey === skey
+    const node = (
+      <Item stamp={row.stamp} author={rowAuthor} admin={inRoom && item.botId !== undefined && item.botId === admin}
+        item={item} p={p} flat={flat} maxWidth={item.kind === 'bot' || item.kind === 'post' ? botMax : userMax} inRoom={inRoom} sessionId={sessionId}
+        speaking={isSpeakingRow}
+        onLongPress={text => setMenuTarget({ text, key: skey, speaker: speakerName })} onOpenFile={openFile} onSaveFile={saveFile} onRetry={retry} open={item.kind === 'steps' ? openSteps[skey] === true : undefined} onToggle={item.kind === 'steps' ? toggleOf(skey) : undefined} />
     )
-  }, [inRoom, botsById, admin, p, flat, botMax, userMax, sessionId, openFile, retry, openSteps])
+    if (activeMatchKey !== null && skey === activeMatchKey) {
+      return <View style={[styles.matchHighlight, { backgroundColor: rgba(p.accent, 0.14) }]}>{node}</View>
+    }
+    return node
+  }, [inRoom, botsById, admin, p, flat, botMax, userMax, sessionId, openFile, saveFile, retry, openSteps, activeMatchKey, tts.status, tts.chatKey, tts.messageKey, chatKey, bot?.name, room?.name, agent?.name])
+
+  const listHeader = useMemo(() => (
+    <Streaming key={sessionId} sessionId={sessionId} p={p} flat={flat} maxWidth={botMax} inRoom={inRoom} />
+  ), [sessionId, p, flat, botMax, inRoom])
+  const listFooter = useMemo(() => (
+    loadingOlder ? <ActivityIndicator style={{ marginVertical: 12 }} color={p.ink3} /> : undefined
+  ), [loadingOlder, p.ink3])
+  const handleListLayout = useCallback((event: { nativeEvent: { layout: { width: number } } }) => {
+    const next = Math.max(0, Math.round(event.nativeEvent.layout.width - 24))
+    setChatWidth(prev => (Math.abs(prev - next) < 1 ? prev : next))
+  }, [])
+  const handleEndReached = useCallback(() => { void loadMore() }, [loadMore])
 
   const empty = page !== null && rows.length === 0
   return (
     <PhotoViewerCtx.Provider value={setPhotos}>
     <KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={KEYBOARD_GAP - insets.bottom} style={[styles.screen, { backgroundColor: p.main }]}>
       {header}
+      {isSearchOpen ? (
+        <View style={[styles.searchBar, { backgroundColor: p.card, borderColor: p.line }]}>
+          <SearchIcon size={16} color={p.ink3} />
+          <TextInput value={searchQuery} onChangeText={setSearchQuery} autoFocus returnKeyType="search"
+            placeholder={t('Search in this chat')} placeholderTextColor={p.ink3}
+            style={[styles.searchInput, { color: p.ink }]} accessibilityLabel={t('Search messages')} />
+          {searchQuery.trim() !== '' ? (
+            <Text style={[type.caption, { color: matchIndices.length > 0 ? p.ink2 : p.ink3, fontVariant: ['tabular-nums'] }]}>
+              {matchIndices.length > 0 ? `${safeMatchPos + 1}/${matchIndices.length}` : t('No matches')}
+            </Text>
+          ) : null}
+          <Pressable accessibilityRole="button" disabled={matchIndices.length === 0} onPress={() => stepSearch(1)} hitSlop={6}
+            style={[styles.searchBtn, { opacity: matchIndices.length === 0 ? 0.35 : 1 }]}>
+            <ChevronUpIcon size={17} color={p.ink2} />
+          </Pressable>
+          <Pressable accessibilityRole="button" disabled={matchIndices.length === 0} onPress={() => stepSearch(-1)} hitSlop={6}
+            style={[styles.searchBtn, { opacity: matchIndices.length === 0 ? 0.35 : 1 }]}>
+            <ChevronDownIcon size={17} color={p.ink2} />
+          </Pressable>
+          <Pressable accessibilityRole="button" accessibilityLabel={t('Close')} onPress={() => setSearch(false)} hitSlop={6} style={styles.searchBtn}>
+            <CloseIcon size={15} color={p.ink2} />
+          </Pressable>
+        </View>
+      ) : null}
       {room !== undefined && (room as { goal?: Goal }).goal ? <GoalBar goal={(room as { goal?: Goal }).goal!} p={p} /> : null}
       {activeTasks.length > 0 ? <TasksBar tasks={activeTasks} inRoom={inRoom} call={call} p={p} /> : null}
-      <View style={styles.list} onLayout={event => setChatWidth(event.nativeEvent.layout.width - 24)}>
+      <View style={styles.list} onLayout={handleListLayout}>
         {gone
           ? <Text style={[type.caption, { color: p.ink3, textAlign: 'center', marginTop: 24 }]}>{t('No messages yet')}</Text>
           : page === null && loadError !== null
@@ -508,43 +722,50 @@ export function ChatView({ bot, room, agent, header, onMissing }: { bot?: Bot; r
                 <Text accessibilityRole="button" style={[type.caption, { color: p.accent, marginTop: 8 }]} onPress={() => { setLoadError(null); void refresh(generation.current) }}>{t('Retry')}</Text>
               </View>
           : page === null || chatWidth <= 0
-            ? <ActivityIndicator style={styles.loading} color={p.accent} />
-            : <FlatList
-                key={room === undefined ? undefined : roomHeadPart(page.cursor)}
-                ref={list}
-                inverted
-                data={rows}
-                keyExtractor={row => row.key}
-                renderItem={renderRow}
-                extraData={openSteps}
-                contentContainerStyle={styles.listContent}
-                keyboardShouldPersistTaps="handled"
-                keyboardDismissMode="interactive"
-                initialNumToRender={14}
-                maxToRenderPerBatch={10}
-                windowSize={11}
-                onEndReached={() => void loadMore()}
-                onEndReachedThreshold={0.6}
-                maintainVisibleContentPosition={{ minIndexForVisible: 0, autoscrollToTopThreshold: awayFromLatest ? undefined : 60 }}
-                onContentSizeChange={() => {
-                  const saved = scrollOffsets.get(chatKey) ?? 0
-                  if (saved > 0 && restoredForRef.current !== chatKey && rows.length > 0) {
-                    restoredForRef.current = chatKey
-                    requestAnimationFrame(() => list.current?.scrollToOffset({ offset: saved, animated: false }))
-                  }
-                }}
-                onScroll={event => {
-                  const y = event.nativeEvent.contentOffset.y
-                  offsetRef.current = y
-                  keepScrollOffset(chatKey, y)
-                  const away = y > 600
-                  if (away !== awayFromLatest) setAwayFromLatest(away)
-                  if (y <= 80 && unreadBelow > 0) setUnreadBelow(0)
-                }}
-                scrollEventThrottle={100}
-                ListHeaderComponent={<Streaming key={sessionId} sessionId={sessionId} p={p} flat={flat} maxWidth={botMax} inRoom={inRoom} />}
-                ListFooterComponent={loadingOlder ? <ActivityIndicator style={{ marginVertical: 12 }} color={p.ink3} /> : undefined}
-              />}
+            ? <ChatSkeleton p={p} />
+            : <ErrorBoundary inline>
+                <FlatList
+                  key={room === undefined ? undefined : roomHeadPart(page.cursor)}
+                  ref={list}
+                  inverted
+                  data={rows}
+                  keyExtractor={rowKey}
+                  renderItem={renderRow}
+                  extraData={extraData}
+                  contentContainerStyle={styles.listContent}
+                  onScrollToIndexFailed={info => {
+                    list.current?.scrollToOffset({ offset: Math.max(0, info.averageItemLength * info.index), animated: false })
+                    setTimeout(() => list.current?.scrollToIndex({ index: info.index, animated: true, viewPosition: 0.45 }), 80)
+                  }}
+                  keyboardShouldPersistTaps="handled"
+                  keyboardDismissMode="interactive"
+                  initialNumToRender={6}
+                  maxToRenderPerBatch={4}
+                  updateCellsBatchingPeriod={32}
+                  windowSize={5}
+                  onEndReached={handleEndReached}
+                  onEndReachedThreshold={0.6}
+                  maintainVisibleContentPosition={{ minIndexForVisible: 0, autoscrollToTopThreshold: awayFromLatest ? undefined : 60 }}
+                  onContentSizeChange={() => {
+                    const saved = scrollOffsets.get(chatKey) ?? 0
+                    if (saved > 0 && restoredForRef.current !== chatKey && rows.length > 0) {
+                      restoredForRef.current = chatKey
+                      requestAnimationFrame(() => list.current?.scrollToOffset({ offset: saved, animated: false }))
+                    }
+                  }}
+                  onScroll={event => {
+                    const y = event.nativeEvent.contentOffset.y
+                    offsetRef.current = y
+                    keepScrollOffset(chatKey, y)
+                    const away = y > 600
+                    if (away !== awayFromLatest) setAwayFromLatest(away)
+                    if (y <= 80 && unreadBelow > 0) setUnreadBelow(0)
+                  }}
+                  scrollEventThrottle={100}
+                  ListHeaderComponent={listHeader}
+                  ListFooterComponent={listFooter}
+                />
+              </ErrorBoundary>}
         {empty && !gone ? <EmptyChat bot={bot} room={room} agent={agent} bots={team?.bots ?? []} p={p} dark={dark} /> : null}
         {awayFromLatest || unreadBelow > 0 ? (
           <Pressable accessibilityRole="button" accessibilityLabel={t('Latest messages')}
@@ -558,27 +779,77 @@ export function ChatView({ bot, room, agent, header, onMissing }: { bot?: Bot; r
       {bot?.blocked !== undefined ? <BlockedCard bot={bot} p={p} /> : null}
       {bot !== undefined ? <ComputerCards bot={bot} p={p} /> : null}
       {running && doingBot ? <ActionRow bot={doingBot} doing={doingText} p={p} dark={dark} /> : null}
-      <Dock question={question} sessionId={sessionId} approvals={approvals} learning={learning} secrets={secrets} connectorRequests={connectorRequests} botName={bot?.name} onOpenConnector={connectorId => { if (connectorCanConnectOnMobile(connectorId)) navigation.navigate('Settings', { screen: 'Connectors', params: { focusId: connectorId }, initial: false }) }} btw={btw} handoff={browserHold} view={team?.views?.[sessionId]} call={call} p={p} expanded={expandedKey} onExpand={setExpandedKey} />
+      {settled ? (
+        <Dock question={question} sessionId={sessionId} approvals={approvals} learning={learning} secrets={secrets} connectorRequests={connectorRequests} botName={bot?.name} onOpenConnector={connectorId => { if (connectorCanConnectOnMobile(connectorId)) navigation.navigate('Settings', { screen: 'Connectors', params: { focusId: connectorId }, initial: false }) }} btw={btw} handoff={browserHold} view={team?.views?.[sessionId]} call={call} p={p} expanded={expandedKey} onExpand={setExpandedKey} />
+      ) : null}
       {fileError ? <Text style={[type.small, { color: p.danger, textAlign: 'center', marginBottom: 4 }]} accessibilityRole="alert">{fileError}</Text> : null}
       {page !== null && loadError !== null ? <Text style={[type.small, { color: p.danger, textAlign: 'center', marginBottom: 4, marginHorizontal: 16 }]} accessibilityRole="alert">{loadError}</Text> : null}
-      <Composer name={bot?.name ?? room?.name ?? agent?.name ?? ''} running={running} canStop={canStop} canAttach={hello?.capabilities?.includes('send-images') === true} onSend={send} onStop={stop} p={p} />
-      <Actions visible={menuText !== null} text={menuText ?? ''} p={p}
-        onClose={() => setMenuText(null)}
-        onSelect={() => { setReaderTitle(null); setReaderText(menuText); setMenuText(null) }} />
-      <Modal visible={readerText !== null} animationType="slide" presentationStyle="pageSheet" onRequestClose={() => setReaderText(null)}>
-        <View style={[styles.reader, { backgroundColor: p.main }]}>
-          <ScrollView contentContainerStyle={{ padding: 20, paddingTop: 24, paddingBottom: 100 }}>
-            {readerTitle !== null ? <Text style={[type.caption, { color: p.ink3, marginBottom: 10 }]}>{readerTitle}</Text> : null}
-            <Text selectable style={[type.bubble, { color: p.ink, fontFamily: readerTitle === null || readerTitle.match(/\.(md|markdown|txt)$/i) ? undefined : 'monospace' }]}>{readerText ?? ''}</Text>
-          </ScrollView>
-          <Pressable accessibilityRole="button" onPress={() => setReaderText(null)} style={[styles.readerClose, { backgroundColor: p.card, borderColor: p.line, bottom: insets.bottom + 16 }]}>
-            <Text style={[type.settingsRow, { color: p.accent }]}>{t('Done')}</Text>
-          </Pressable>
-        </View>
-      </Modal>
-      <PhotoViewer open={photos} onClose={() => setPhotos(null)} />
+      <TtsBar />
+      <Composer name={bot?.name ?? room?.name ?? agent?.name ?? ''} running={running} canStop={canStop} canAttach={hello?.capabilities?.includes('send-images') === true} onSend={send} onStop={stop} p={p} mentions={mentions} commands={commands} />
+      {menuTarget !== null ? (
+        <Actions
+          visible
+          text={menuTarget.text}
+          p={p}
+          canSpeak={computer !== null && identity != null && cleanTextForTts(menuTarget.text) !== ''}
+          isSpeakingThis={tts.status !== 'idle' && tts.chatKey === chatKey && tts.messageKey === menuTarget.key}
+          onSpeak={() => {
+            if (!computer || !identity) return
+            void speakMessage({
+              computer,
+              identity,
+              rawText: menuTarget.text,
+              messageKey: menuTarget.key,
+              chatKey,
+              speakerLabel: menuTarget.speaker,
+            })
+          }}
+          onStopSpeak={stopTts}
+          onClose={() => setMenuTarget(null)}
+          onSelect={() => { setReaderTitle(null); setReaderText(menuTarget.text); setMenuTarget(null) }}
+        />
+      ) : null}
+      {readerText !== null ? (
+        <Modal visible animationType="slide" presentationStyle="pageSheet" onRequestClose={() => setReaderText(null)}>
+          <View style={[styles.reader, { backgroundColor: p.main }]}>
+            <ScrollView contentContainerStyle={{ padding: 20, paddingTop: 24, paddingBottom: 100 }}>
+              {readerTitle !== null ? <Text style={[type.caption, { color: p.ink3, marginBottom: 10 }]}>{readerTitle}</Text> : null}
+              <Text selectable style={[type.bubble, { color: p.ink, fontFamily: readerTitle === null || readerTitle.match(/\.(md|markdown|txt)$/i) ? undefined : 'monospace' }]}>{readerText}</Text>
+            </ScrollView>
+            <Pressable accessibilityRole="button" onPress={() => setReaderText(null)} style={[styles.readerClose, { backgroundColor: p.card, borderColor: p.line, bottom: insets.bottom + 16 }]}>
+              <Text style={[type.settingsRow, { color: p.accent }]}>{t('Done')}</Text>
+            </Pressable>
+          </View>
+        </Modal>
+      ) : null}
+      {photos !== null ? <PhotoViewer open={photos} onClose={() => setPhotos(null)} /> : null}
     </KeyboardAvoidingView>
     </PhotoViewerCtx.Provider>
+  )
+}
+
+// Lightweight placeholder bubbles shown during cold open while the first page RPC is
+// in flight, avoiding a blank flash or spinner while the push transition plays.
+const SKELETON_ROWS: { right: boolean; width: `${number}%`; height: number }[] = [
+  { right: true, width: '52%', height: 38 },
+  { right: false, width: '74%', height: 64 },
+  { right: true, width: '44%', height: 38 },
+  { right: false, width: '82%', height: 86 },
+  { right: false, width: '60%', height: 42 },
+]
+
+function ChatSkeleton({ p }: { p: ReturnType<typeof useTheme>['p'] }) {
+  return (
+    <View pointerEvents="none" style={styles.skeleton}>
+      {SKELETON_ROWS.map((row, index) => (
+        <View key={index} style={[styles.skeletonBubble, {
+          alignSelf: row.right ? 'flex-end' : 'flex-start',
+          width: row.width,
+          height: row.height,
+          backgroundColor: row.right ? p.hover : p.bubble,
+        }]} />
+      ))}
+    </View>
   )
 }
 
@@ -774,12 +1045,28 @@ function Streaming({ sessionId, p, flat, maxWidth, inRoom }: { sessionId: string
   return text === '' ? null : <Item item={{ kind: 'bot', text }} p={p} flat={flat} maxWidth={maxWidth} inRoom={inRoom} sessionId={sessionId} />
 }
 
+function itemMatchesQuery(item: ChatItem, q: string): boolean {
+  if (typeof item.text === 'string' && item.text.toLowerCase().includes(q)) return true
+  if (Array.isArray(item.texts) && item.texts.some(part => part.toLowerCase().includes(q))) return true
+  if (typeof item.title === 'string' && item.title.toLowerCase().includes(q)) return true
+  if (typeof item.name === 'string' && item.name.toLowerCase().includes(q)) return true
+  if (Array.isArray(item.files) && item.files.some(file => file.name.toLowerCase().includes(q))) return true
+  if (Array.isArray(item.tools) && item.tools.some(tool => tool.name.toLowerCase().includes(q) || (tool.label ?? '').toLowerCase().includes(q))) return true
+  return false
+}
+
 const type = { caption: { fontSize: 12, lineHeight: 16 }, small: { fontSize: 13, lineHeight: 18 }, bubble: { fontSize: 16, lineHeight: 24 }, settingsRow: { fontSize: 16, lineHeight: 22 } }
 const styles = StyleSheet.create({
   screen: { flex: 1 },
   loading: { flex: 1 },
   list: { flex: 1 },
   listContent: { paddingVertical: 8, paddingHorizontal: 12 },
+  searchBar: { flexDirection: 'row', alignItems: 'center', gap: 6, marginHorizontal: 12, marginBottom: 6, paddingHorizontal: 12, height: 40, borderRadius: 20, borderWidth: StyleSheet.hairlineWidth },
+  searchInput: { flex: 1, fontSize: 14, paddingVertical: 4 },
+  searchBtn: { width: 28, height: 28, alignItems: 'center', justifyContent: 'center' },
+  matchHighlight: { borderRadius: 14, marginHorizontal: -6, paddingHorizontal: 6, paddingVertical: 2 },
+  skeleton: { flex: 1, justifyContent: 'flex-end', paddingVertical: 12, paddingHorizontal: 12, gap: 10 },
+  skeletonBubble: { borderRadius: 18, opacity: 0.72 },
   reader: { flex: 1 },
   empty: { position: 'absolute', left: 24, right: 24, top: '28%', alignItems: 'center' },
   toLatest: { position: 'absolute', right: 14, bottom: 10, width: 38, height: 38, borderRadius: 19, borderWidth: StyleSheet.hairlineWidth, alignItems: 'center', justifyContent: 'center' },

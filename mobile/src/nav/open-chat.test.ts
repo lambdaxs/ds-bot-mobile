@@ -111,3 +111,35 @@ test('activeChatTarget resolves launch fallback and clears when another screen i
   fresh.dispatch(CommonActions.navigate('Needs'))
   assert.equal(activeChatTarget(fresh.getState(), 'b-chief'), undefined)
 })
+
+test('openChat preserves Tabs at the root when opened from Tabs or Needs modal', () => {
+  const tabRouter = StackRouter({})
+  const tabOptions = { routeNames: ['Tabs', ...ROUTE_NAMES], routeParamList: {}, routeGetIdList: {} }
+  let state = tabRouter.getInitialState(tabOptions)
+  const nav = {
+    getState: () => state,
+    dispatch(action: NavigationAction) {
+      const next = tabRouter.getStateForAction(state, action as any, tabOptions)
+      if (next !== null) state = tabRouter.getRehydratedState(next, tabOptions)
+    },
+  }
+
+  // Opening from root Tabs pushes Chat on top so Back returns to Tabs.
+  openChat(nav, { kind: 'bot', id: 'b-chief' })
+  assert.deepEqual(state.routes.map(r => r.name), ['Tabs', 'Chat'])
+  assert.deepEqual(state.routes[1].params, { kind: 'bot', id: 'b-chief' })
+
+  // Opening from a pushed detail screen pops back to Chat while keeping Tabs.
+  nav.dispatch(CommonActions.navigate('BotDetails', { botId: 'b-chief' }))
+  openChat(nav, { kind: 'room', id: 'r-team' })
+  assert.deepEqual(state.routes.map(r => r.name), ['Tabs', 'Chat'])
+  assert.deepEqual(state.routes[1].params, { kind: 'room', id: 'r-team' })
+
+  // Opening from Needs modal on top of Tabs replaces Needs with Chat, keeping Tabs.
+  state = tabRouter.getInitialState(tabOptions)
+  nav.dispatch(CommonActions.navigate('Needs'))
+  assert.deepEqual(state.routes.map(r => r.name), ['Tabs', 'Needs'])
+  openChat(nav, { kind: 'bot', id: 'b-coder' })
+  assert.deepEqual(state.routes.map(r => r.name), ['Tabs', 'Chat'])
+  assert.deepEqual(state.routes[1].params, { kind: 'bot', id: 'b-coder' })
+})

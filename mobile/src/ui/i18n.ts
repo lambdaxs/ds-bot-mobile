@@ -260,6 +260,54 @@ const MOBILE_ZH: Record<string, string> = {
   'Scheduled task': '定时任务',
   'Jump to latest': '回到底部',
   'New messages below': '下方有新消息',
+  'Discover': '发现',
+  'Me': '我的',
+  'Web panel entry': '插件面板入口',
+  'Configured': '已配置',
+  'Not set': '未设置',
+  'Save & open': '保存并打开',
+  'Change entry URL': '换一个入口地址',
+  'Clear entry URL': '清除入口地址',
+  'Open in browser': '在浏览器中打开',
+  'Refresh': '刷新',
+  'Plugin panels are web pages. Paste your mobile web entry link once to save it. For Basic Auth, put user:pass@ before the host.': '插件面板是网页，需要在 App 里打开它。把手机网页版入口链接粘进来一次，之后都记住。公网地址要把 Basic 账号写在前面：https://账号:密码@手机入口域名/',
+  'Search messages': '搜索聊天记录',
+  'No matches': '无匹配',
+  'Previous match': '上一条',
+  'Next match': '下一条',
+  'Group goal': '群目标',
+  'Group details': '群详情',
+  'Quick command': '快捷指令',
+  'Quick commands': '快捷指令与技能',
+  'Mention a member': '提及群成员',
+  'Search in this chat': '搜索当前聊天消息',
+  'Open schedules': '查看定时任务',
+  'Open memory': '查看记忆',
+  'Open workspace folder': '查看工作目录',
+  'Open side chat': '打开侧边对话',
+  'Open group details': '查看群目标与成员',
+  'Messages': '消息',
+  'All': '全部',
+  'Working': '工作中',
+  'Groups': '群聊',
+  'Pending': '待处理',
+  'Processing': '处理中',
+  'Standby': '随时待命',
+  'Yesterday': '昨天',
+  'No matching chats': '没有符合条件的会话',
+  'Syncing…': '同步中…',
+  'Syncing plugins…': '正在同步 DSH 插件库…',
+  'Sync failed': '同步失败',
+  'Failed to load plugins': '无法获取插件列表',
+  'No plugins available': '暂无可用插件面板',
+  'Install panel plugins in DSH on your computer, then pull down to refresh.': '在家里电脑的 DSH 中安装面板插件后，下拉即可自动同步。',
+  'plugins': '个插件',
+  'Server connection is not ready yet': '服务器连接尚未就绪',
+  'Session expired, tap Retry to reconnect': '会话已过期，点重试自动续签',
+  'Reconnect session': '重新鉴权并刷新',
+  'Open plugin web version': '用插件网页版打开',
+  'Switch to native view': '切回原生视图',
+  'Plugin updated — using web version': '插件已升级，当前以网页版运行',
 }
 
 const systemZh = (): boolean => {
@@ -320,3 +368,13 @@ export function clockLabel(time: number, now = Date.now()): string {
   return isZh() ? `${year}${d.getMonth() + 1}月${d.getDate()}日 ${WEEK_ZH[d.getDay()]} ${clock(time)}` : `${WEEK_EN[d.getDay()]}, ${MONTHS[d.getMonth()].slice(0, 3)} ${d.getDate()}${year} ${clock(time)}`
 }
 export const messageClock = (time: number, now = Date.now()) => (daysBefore(time, now) === 0 ? clock(time) : clockLabel(time, now))
+
+export function listTime(time?: number, now = Date.now()): string {
+  if (typeof time !== 'number' || !Number.isFinite(time) || time <= 0) return ''
+  const days = daysBefore(time, now)
+  if (days === 0) return `${pad(new Date(time).getHours())}:${pad(new Date(time).getMinutes())}`
+  if (days === 1) return t('Yesterday')
+  const d = new Date(time)
+  if (d.getFullYear() === new Date(now).getFullYear()) return `${d.getMonth() + 1}/${d.getDate()}`
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`
+}

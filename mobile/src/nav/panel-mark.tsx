@@ -1,9 +1,10 @@
 import { createElement as h } from 'react'
 import Svg, { Circle, Path, Rect } from 'react-native-svg'
+import type { PanelIconKind } from './panels.ts'
 
-// The six plugin marks, drawn to the same grid as the other icons (viewBox 20x20,
-// 1.6 stroke, round caps) so the discover grid reads as one family.
-export function PanelMark({ kind, size = 24, color = '#333' }: { kind: 'book' | 'chart' | 'games' | 'cloud' | 'activity' | 'music'; size?: number; color?: string }) {
+// Plugin panel icons, drawn to the same 20x20 grid (1.6 stroke, round caps) so
+// both known and dynamically discovered DSH plugins read as one family.
+export function PanelMark({ kind, size = 24, color = '#333' }: { kind: PanelIconKind | string; size?: number; color?: string }) {
   const common = { width: size, height: size, viewBox: '0 0 20 20', fill: 'none', stroke: color, strokeWidth: 1.6, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const }
   switch (kind) {
     case 'book':
@@ -18,5 +19,15 @@ export function PanelMark({ kind, size = 24, color = '#333' }: { kind: 'book' | 
       return h(Svg, common, h(Path, { d: 'M2.5 11h3.5l2-5 3 10 2.5-6.5 1.7 3.5h2.3' }))
     case 'music':
       return h(Svg, common, h(Circle, { cx: 6.5, cy: 14, r: 2.2 }), h(Circle, { cx: 14, cy: 12, r: 2.2 }), h(Path, { d: 'M8.7 14V6.5l7.5-2V12' }))
+    case 'terminal':
+      return h(Svg, common, h(Rect, { x: 2.8, y: 4, width: 14.4, height: 12, rx: 2.5 }), h(Path, { d: 'M6 8.5l2.5 2-2.5 2M10.5 12.5h3.5' }))
+    case 'folder':
+      return h(Svg, common, h(Path, { d: 'M3 6.2a1.7 1.7 0 0 1 1.7-1.7h3.6l1.7 1.8h5.3A1.7 1.7 0 0 1 17 8v6.8a1.7 1.7 0 0 1-1.7 1.7H4.7A1.7 1.7 0 0 1 3 14.8z' }))
+    case 'globe':
+      return h(Svg, common, h(Circle, { cx: 10, cy: 10, r: 6.8 }), h(Path, { d: 'M3.4 10h13.2M10 3.2c2.2 2.1 2.2 11.5 0 13.6M10 3.2c-2.2 2.1-2.2 11.5 0 13.6' }))
+    case 'sparkles':
+      return h(Svg, common, h(Path, { d: 'M10 3.2l1.6 4.4 4.4 1.6-4.4 1.6-1.6 4.4-1.6-4.4-4.4-1.6 4.4-1.6z' }), h(Path, { d: 'M15.8 3.6v2.4M14.6 4.8h2.4' }))
+    default:
+      return h(Svg, common, h(Rect, { x: 3.2, y: 3.2, width: 5.4, height: 5.4, rx: 1.4 }), h(Rect, { x: 11.4, y: 3.2, width: 5.4, height: 5.4, rx: 1.4 }), h(Rect, { x: 3.2, y: 11.4, width: 5.4, height: 5.4, rx: 1.4 }), h(Rect, { x: 11.4, y: 11.4, width: 5.4, height: 5.4, rx: 1.4 }))
   }
 }

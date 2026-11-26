@@ -115,6 +115,26 @@ export function CloseIcon({ size = 18, color }: IconProps) {
   )
 }
 
+export function RefreshIcon({ size = 18, color }: IconProps) {
+  const { p } = useTheme()
+  const c = use(color, p.ink2)
+  return h(Svg, { width: size, height: size, viewBox: '0 0 20 20', fill: 'none', stroke: c, strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' },
+    h(Path, { d: 'M16.2 10a6.2 6.2 0 1 1-1.6-4.15' }),
+    h(Path, { d: 'M16.4 3.8v3.2h-3.2' }))
+}
+
+export function ChevronUpIcon({ size = 18, color }: IconProps) {
+  const { p } = useTheme()
+  return h(Svg, { width: size, height: size, viewBox: '0 0 20 20', fill: 'none', stroke: use(color, p.ink2), strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' },
+    h(Path, { d: 'M4.5 12.5L10 7l5.5 5.5' }))
+}
+
+export function ChevronDownIcon({ size = 18, color }: IconProps) {
+  const { p } = useTheme()
+  return h(Svg, { width: size, height: size, viewBox: '0 0 20 20', fill: 'none', stroke: use(color, p.ink2), strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' },
+    h(Path, { d: 'M4.5 7.5L10 13l5.5-5.5' }))
+}
+
 export function SideIcon({ size = 20, color }: IconProps) {
   return (
     <Svg width={size} height={size} viewBox="0 0 20 20" fill="none" stroke={color} strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round">

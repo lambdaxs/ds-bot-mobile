@@ -1,153 +1,342 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { ActivityIndicator, Linking, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ActivityIndicator, Linking, Modal, Pressable, StyleSheet, Text, View } from 'react-native'
 import { WebView as RNWebView } from 'react-native-webview'
+import * as Clipboard from 'expo-clipboard'
+import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import { useTeam } from '../team/context.tsx'
+import { gatewayBaseUrl, panelWarmUrl, requestPanelEnterUrl, type Panel, type PanelEnterMode } from '../nav/panels.ts'
+import { openChat } from '../nav/open-chat.ts'
+import { resolvePluginEngine } from '../plugins/registry.ts'
+import { registerBuiltinNativePlugins } from '../plugins/register-all.ts'
+import { t } from '../ui/i18n.ts'
+
+registerBuiltinNativePlugins()
+import { type as typeScale, useTheme } from '../ui/tokens.ts'
+import { ChevronLeftIcon, DotsIcon, RefreshIcon } from '../ui/icons.tsx'
 
 // The package's component type does not resolve under this project's strict settings;
 // the props below are the documented ones, so the value is used through a loose type.
 const WebView = RNWebView as unknown as React.ComponentType<any>
-import { useSafeAreaInsets } from 'react-native-safe-area-context'
-import * as SecureStore from '../storage'
-import { t } from '../ui/i18n.ts'
-import { radius, type as typeScale, useTheme } from '../ui/tokens.ts'
-import { ChevronLeftIcon } from '../ui/icons.tsx'
 
-const URL_KEY = 'dsbot.webEntry'
-// A build may carry the entry for testing; a normal build has none and asks once.
-const DEFAULT_ENTRY = (process.env.EXPO_PUBLIC_WEB_ENTRY ?? '').trim() || null
+// Track hosts whose WebView already received a valid 28-day dsbot-mobile session cookie
+// during this app process so subsequent plugin switches skip the ticket + 303 hop.
+const warmSessionHosts = new Set<string>()
 
-// A pasted entry may carry the gateway's HTTP Basic account as user:pass@ in it. The
-// WebView cannot show a login prompt for us, so the account is taken out of the URL
-// and handed to the WebView as its Basic credential.
-export function splitCredential(entry: string): { url: string; auth?: { username: string; password: string } } {
-  try {
-    const parsed = new URL(entry)
-    if (parsed.username === '' && parsed.password === '') return { url: entry }
-    const auth = { username: decodeURIComponent(parsed.username), password: decodeURIComponent(parsed.password) }
-    parsed.username = ''
-    parsed.password = ''
-    return { url: parsed.toString(), auth }
-  } catch {
-    return { url: entry }
-  }
-}
-
-// The plugin panels are web apps, so they open here in a WebView. The entry is the
-// phone gateway's address (with its device key); it is asked for once and kept in the
-// app's private storage, since the link itself is the credential.
 export function PanelScreen({ route, navigation }: any) {
   const { p, dark } = useTheme()
   const insets = useSafeAreaInsets()
-  const panelId = String(route.params?.panelId ?? '')
-  const title = String(route.params?.title ?? '')
-  const [entry, setEntry] = useState<string | null | undefined>(undefined)
-  const [draft, setDraft] = useState('')
-  const [loading, setLoading] = useState(true)
+  const { computer, identity, team } = useTeam()
+
+  const routePanel = route.params?.panel as Panel | undefined
+  const panelId = String(routePanel?.id ?? route.params?.panelId ?? '')
+  const title = String(route.params?.title ?? routePanel?.label ?? panelId)
+  const directTargetParam = typeof route.params?.directTarget === 'string' ? route.params.directTarget : undefined
+
+  const panel: Panel = useMemo(() => (
+    routePanel ?? {
+      id: panelId,
+      label: title,
+      desc: '',
+      icon: 'grid',
+      tint: '#3b82f6',
+      apiVersion: 1,
+      minNativeVersion: 1,
+    }
+  ), [routePanel, panelId, title])
+
+  const [forceWeb, setForceWeb] = useState(false)
+  const [refreshSeq, setRefreshSeq] = useState(0)
+  const [entryUrl, setEntryUrl] = useState<string | null>(null)
+  const [baseUrl, setBaseUrl] = useState<string | null>(null)
+  const [authenticating, setAuthenticating] = useState(false)
+  const [progress, setProgress] = useState(0)
   const [failed, setFailed] = useState<string | null>(null)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [reloadKey, setReloadKey] = useState(0)
+  const retriedAuthRef = useRef(false)
   const web = useRef<any>(null)
 
-  useEffect(() => {
-    void SecureStore.getItemAsync(URL_KEY).then(saved => { const next = saved ?? DEFAULT_ENTRY; setEntry(next); setDraft(next ?? '') })
-  }, [])
+  const resolution = useMemo(
+    () => resolvePluginEngine(panel, { forceWeb, directTarget: directTargetParam }),
+    [panel, forceWeb, directTargetParam],
+  )
+  const webMode: PanelEnterMode = resolution.engine === 'direct' ? 'direct' : 'shell'
+  const themeName: 'dark' | 'light' = dark ? 'dark' : 'light'
 
-  const save = useCallback(async () => {
-    const text = draft.trim()
-    if (text === '') return
-    await SecureStore.setItemAsync(URL_KEY, text)
-    setEntry(text)
+  const openSession = useCallback(async (forceTicket = false) => {
+    if (!computer || !identity) {
+      setAuthenticating(false)
+      setFailed(t('Server connection is not ready yet'))
+      return
+    }
+    const base = gatewayBaseUrl(computer.server)
+    if (base === null) {
+      setAuthenticating(false)
+      setFailed(t('Server connection is not ready yet'))
+      return
+    }
+    setBaseUrl(base)
     setFailed(null)
-    setLoading(true)
-  }, [draft])
+    setProgress(0.15)
 
-  // The web app opens a panel through its own layout object; the phone asks for it
-  // with an event the mobile shell listens to, so nothing here depends on the web
-  // bundle's internals.
-  const injected = `
-    (function () {
-      var tries = 0;
-      function open() {
-        try { window.dispatchEvent(new CustomEvent('dsbot:open-panel', { detail: ${JSON.stringify(panelId)} })); } catch (e) {}
-        if (++tries < 20) setTimeout(open, 400);
-      }
-      setTimeout(open, 300);
-      true;
-    })();`
+    // Fast path: if this host already has a warm WebView cookie in this session,
+    // load the pure micro-shell or direct page immediately (0 ticket round-trip, 0 redirect).
+    if (!forceTicket && warmSessionHosts.has(computer.hostDeviceId)) {
+      const url = panelWarmUrl(base, panel.id, {
+        mode: webMode,
+        target: resolution.directTarget,
+        theme: themeName,
+      })
+      setEntryUrl(url)
+      setAuthenticating(false)
+      setReloadKey(n => n + 1)
+      return
+    }
 
-  if (entry === undefined) return <View style={{ flex: 1, backgroundColor: p.main }} />
-  if (entry === null) {
-    return (
-      <View style={{ flex: 1, backgroundColor: p.main, paddingTop: insets.top + 6 }}>
-        <View style={styles.head}>
-          <Pressable accessibilityRole="button" accessibilityLabel={t('Back')} onPress={() => navigation.goBack()} hitSlop={8} style={styles.back}>
-            <ChevronLeftIcon size={20} color={p.ink2} />
-          </Pressable>
-          <Text style={[typeScale.headerTitle, { color: p.ink }]}>{title}</Text>
-          <View style={styles.back} />
-        </View>
-        <View style={{ padding: 20, gap: 12 }}>
-          <Text style={[typeScale.small, { color: p.ink2 }]}>插件面板是网页，需要在 App 里打开它。把手机网页版入口链接粘进来一次，之后都记住。公网地址要把 Basic 账号写在前面：https://账号:密码@手机入口域名/</Text>
-          <TextInput value={draft} onChangeText={setDraft} placeholder="http://192.168.31.x:8099/?k=…"
-            placeholderTextColor={p.ink3} autoCapitalize="none" autoCorrect={false} multiline
-            style={[styles.input, { color: p.ink, borderColor: p.line2, backgroundColor: p.card }]} />
-          <Pressable accessibilityRole="button" onPress={() => void save()} style={({ pressed }) => [styles.primary, { backgroundColor: p.accent, opacity: pressed ? 0.85 : 1 }]}>
-            <Text style={{ color: p.accentInk, fontSize: 15, fontWeight: '600' }}>保存并打开</Text>
-          </Pressable>
-        </View>
-      </View>
-    )
+    setAuthenticating(true)
+    try {
+      const { url } = await requestPanelEnterUrl(computer, identity, panel.id, {
+        mode: webMode,
+        target: resolution.directTarget,
+        theme: themeName,
+      })
+      warmSessionHosts.add(computer.hostDeviceId)
+      retriedAuthRef.current = forceTicket
+      setEntryUrl(url)
+      setReloadKey(n => n + 1)
+    } catch (error) {
+      setFailed(error instanceof Error ? error.message : String(error))
+      setProgress(1)
+    } finally {
+      setAuthenticating(false)
+    }
+  }, [computer, identity, panel.id, webMode, resolution.directTarget, themeName])
+
+  useEffect(() => {
+    if (resolution.engine === 'native') {
+      setEntryUrl(null)
+      setAuthenticating(false)
+      setFailed(null)
+      setProgress(0)
+      return
+    }
+    retriedAuthRef.current = false
+    void openSession(false)
+  }, [resolution.engine, openSession])
+
+  const handleOpenChat = useCallback((prompt?: string) => {
+    if (prompt && prompt.trim() !== '') {
+      void Clipboard.setStringAsync(prompt).catch(() => {})
+    }
+    const mainBot = team?.bots?.find(b => b.id === team?.mainBotId) ?? team?.bots?.[0]
+    if (mainBot) {
+      openChat(navigation, { kind: 'bot', id: mainBot.id })
+    } else {
+      navigation.navigate('Tabs', { screen: 'Bots' })
+    }
+  }, [team, navigation])
+
+  const handleOpenDirect = useCallback((targetPath: string, nextTitle?: string) => {
+    navigation.push('Panel', {
+      panel,
+      panelId: panel.id,
+      title: nextTitle ?? title,
+      directTarget: targetPath,
+    })
+  }, [navigation, panel, title])
+
+  const handleWebMessage = useCallback((event: any) => {
+    const raw = event?.nativeEvent?.data
+    if (typeof raw !== 'string') return
+    let msg: any = null
+    try { msg = JSON.parse(raw) } catch { return }
+    if (!msg || typeof msg !== 'object') return
+    if (msg.type === 'copy' && typeof msg.text === 'string') {
+      void Clipboard.setStringAsync(msg.text).catch(() => {})
+    } else if (msg.type === 'open-chat') {
+      handleOpenChat(typeof msg.prompt === 'string' ? msg.prompt : undefined)
+    }
+  }, [handleOpenChat])
+
+  const handleRefresh = () => {
+    if (resolution.engine === 'native') {
+      setRefreshSeq(n => n + 1)
+      return
+    }
+    if (failed !== null || entryUrl === null) {
+      void openSession(true)
+      return
+    }
+    setFailed(null)
+    setProgress(0.15)
+    web.current?.reload()
   }
-  const target = splitCredential(entry)
+
+  const handleOpenExternal = async () => {
+    setMenuOpen(false)
+    if (computer && identity) {
+      try {
+        const { url } = await requestPanelEnterUrl(computer, identity, panel.id, {
+          mode: webMode,
+          target: resolution.directTarget,
+          theme: themeName,
+        })
+        await Linking.openURL(url)
+        return
+      } catch { /* fall back to baseUrl */ }
+    }
+    if (baseUrl) void Linking.openURL(baseUrl).catch(() => {})
+  }
+
+  const canSwitchToNative = resolution.spec !== undefined && resolution.reason === 'user-web'
+  const NativeComponent = resolution.engine === 'native' ? resolution.spec?.component : undefined
+
   return (
     <View style={{ flex: 1, backgroundColor: p.main }}>
-      <View style={{ paddingTop: insets.top + 6, paddingBottom: 8, paddingHorizontal: 10, backgroundColor: p.main }}>
+      <View style={{ paddingTop: insets.top + 6, paddingBottom: 8, paddingHorizontal: 10, backgroundColor: p.main, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: p.line }}>
         <View style={{ flexDirection: 'row', alignItems: 'center' }}>
           <Pressable accessibilityRole="button" accessibilityLabel={t('Back')} onPress={() => navigation.goBack()} hitSlop={8} style={styles.back}>
             <ChevronLeftIcon size={20} color={p.ink2} />
           </Pressable>
-          <Text style={[typeScale.headerTitle, { color: p.ink, flex: 1, textAlign: 'center' }]} numberOfLines={1}>{title}</Text>
-          <View style={styles.back} />
-        </View>
-      </View>
-      <View style={{ flex: 1 }}>
-        <WebView
-          ref={web}
-          source={{ uri: target.url }}
-          basicAuthCredential={target.auth}
-          incognito={false}
-          cacheEnabled
-          injectedJavaScript={injected}
-          onLoadStart={() => { setLoading(true); setFailed(null) }}
-          onLoadEnd={() => setLoading(false)}
-          onError={(event: any) => { setLoading(false); setFailed(event.nativeEvent.description ?? 'load failed') }}
-          onHttpError={(event: any) => { setLoading(false); setFailed(`HTTP ${event.nativeEvent.statusCode}`) }}
-          onShouldStartLoadWithRequest={(request: any) => {
-            if (request.url.startsWith('http://') || request.url.startsWith('https://') || request.url.startsWith('about:')) return true
-            void Linking.openURL(request.url)
-            return false
-          }}
-          allowsBackForwardNavigationGestures
-          setSupportMultipleWindows={false}
-          style={{ flex: 1, backgroundColor: p.main }}
-        />
-        {loading ? <View style={[StyleSheet.absoluteFill, { alignItems: 'center', justifyContent: 'center', backgroundColor: dark ? p.main : p.main }]}><ActivityIndicator color={p.accent} /></View> : null}
-        {failed !== null ? (
-          <View style={[StyleSheet.absoluteFill, { alignItems: 'center', justifyContent: 'center', backgroundColor: p.main, padding: 24, gap: 10 }]}>
-            <Text style={[typeScale.small, { color: p.danger, textAlign: 'center' }]}>{failed}</Text>
-            <Pressable accessibilityRole="button" onPress={() => { setFailed(null); setLoading(true); web.current?.reload() }} hitSlop={8}>
-              <Text style={[typeScale.small, { color: p.accent }]}>{t('Retry')}</Text>
+          <View style={{ flex: 1, alignItems: 'center', minWidth: 0 }}>
+            <Text style={[typeScale.headerTitle, { color: p.ink }]} numberOfLines={1}>{title}</Text>
+            {resolution.reason === 'version-fallback' ? (
+              <Text style={{ fontSize: 10, color: p.ink3, marginTop: 1 }} numberOfLines={1}>{t('Plugin updated — using web version')}</Text>
+            ) : null}
+          </View>
+          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <Pressable accessibilityRole="button" accessibilityLabel={t('Refresh')} onPress={handleRefresh} hitSlop={6} style={styles.iconBtn}>
+              <RefreshIcon size={18} color={p.ink2} />
             </Pressable>
-            <Pressable accessibilityRole="button" onPress={() => { setEntry(null); setDraft('') }} hitSlop={8}>
-              <Text style={[typeScale.small, { color: p.ink3 }]}>换一个入口地址</Text>
+            <Pressable accessibilityRole="button" accessibilityLabel={t('Actions')} onPress={() => setMenuOpen(true)} hitSlop={6} style={styles.iconBtn}>
+              <DotsIcon size={20} color={p.ink2} />
             </Pressable>
           </View>
-        ) : null}
+        </View>
       </View>
+
+      {resolution.engine !== 'native' ? (
+        <View style={{ height: 2, backgroundColor: 'transparent' }}>
+          {progress > 0 && progress < 1 ? <View style={{ height: 2, width: `${Math.max(12, Math.round(progress * 100))}%`, backgroundColor: p.accent }} /> : null}
+        </View>
+      ) : null}
+
+      <View style={{ flex: 1 }}>
+        {NativeComponent !== undefined && computer && identity ? (
+          <NativeComponent
+            panel={panel}
+            computer={computer}
+            identity={identity}
+            onOpenWebShell={() => setForceWeb(true)}
+            onOpenDirect={handleOpenDirect}
+            onOpenChat={handleOpenChat}
+            refreshSeq={refreshSeq}
+            navigation={navigation}
+          />
+        ) : (
+          <>
+            {entryUrl !== null ? (
+              <WebView
+                key={reloadKey}
+                ref={web}
+                source={{ uri: entryUrl }}
+                incognito={false}
+                cacheEnabled
+                sharedCookiesEnabled
+                thirdPartyCookiesEnabled
+                onMessage={handleWebMessage}
+                onLoadStart={() => { setProgress(0.15); setFailed(null) }}
+                onLoadProgress={(event: any) => { setProgress(Number(event?.nativeEvent?.progress ?? 0)) }}
+                onLoadEnd={() => { setProgress(1) }}
+                onError={(event: any) => { setProgress(1); setFailed(event.nativeEvent.description ?? 'load failed') }}
+                onHttpError={(event: any) => {
+                  const status = Number(event?.nativeEvent?.statusCode ?? 0)
+                  if (status === 401 && computer && !retriedAuthRef.current) {
+                    warmSessionHosts.delete(computer.hostDeviceId)
+                    retriedAuthRef.current = true
+                    void openSession(true)
+                    return
+                  }
+                  setProgress(1)
+                  setFailed(status === 401 ? t('Session expired, tap Retry to reconnect') : `HTTP ${status}`)
+                }}
+                onShouldStartLoadWithRequest={(request: any) => {
+                  if (request.url.startsWith('http://') || request.url.startsWith('https://') || request.url.startsWith('about:')) return true
+                  void Linking.openURL(request.url)
+                  return false
+                }}
+                allowsBackForwardNavigationGestures
+                setSupportMultipleWindows={false}
+                style={{ flex: 1, backgroundColor: p.main }}
+              />
+            ) : null}
+            {authenticating ? (
+              <View style={[StyleSheet.absoluteFill, { alignItems: 'center', justifyContent: 'center', backgroundColor: p.main, gap: 10 }]}>
+                <ActivityIndicator color={p.accent} />
+                <Text style={[typeScale.small, { color: p.ink3 }]}>{t('Connecting…')}</Text>
+              </View>
+            ) : null}
+            {failed !== null && !authenticating ? (
+              <View style={[StyleSheet.absoluteFill, { alignItems: 'center', justifyContent: 'center', backgroundColor: p.main, padding: 24, gap: 12 }]}>
+                <Text style={[typeScale.small, { color: p.danger, textAlign: 'center' }]}>{failed}</Text>
+                <Pressable accessibilityRole="button" onPress={() => void openSession(true)} hitSlop={8}
+                  style={({ pressed }) => [styles.retryBtn, { backgroundColor: p.accent, opacity: pressed ? 0.85 : 1 }]}>
+                  <Text style={[typeScale.small, { color: p.accentInk, fontWeight: '600' }]}>{t('Retry')}</Text>
+                </Pressable>
+              </View>
+            ) : null}
+          </>
+        )}
+      </View>
+
+      {menuOpen ? (
+        <Modal visible transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
+          <Pressable style={styles.scrim} onPress={() => setMenuOpen(false)} accessibilityLabel={t('Close')}>
+            <View style={[styles.sheet, { backgroundColor: p.card, borderColor: p.line }]}>
+              {resolution.engine === 'native' ? (
+                <>
+                  <Pressable accessibilityRole="button" onPress={() => { setMenuOpen(false); setForceWeb(true) }} style={({ pressed }) => [styles.sheetRow, pressed && { backgroundColor: p.hover }]}>
+                    <Text style={[typeScale.settingsRow, { color: p.ink }]}>{t('Open plugin web version')}</Text>
+                  </Pressable>
+                  <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: p.line }} />
+                </>
+              ) : null}
+              {canSwitchToNative ? (
+                <>
+                  <Pressable accessibilityRole="button" onPress={() => { setMenuOpen(false); setForceWeb(false) }} style={({ pressed }) => [styles.sheetRow, pressed && { backgroundColor: p.hover }]}>
+                    <Text style={[typeScale.settingsRow, { color: p.ink }]}>{t('Switch to native view')}</Text>
+                  </Pressable>
+                  <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: p.line }} />
+                </>
+              ) : null}
+              {resolution.engine !== 'native' ? (
+                <>
+                  <Pressable accessibilityRole="button" onPress={() => { setMenuOpen(false); void openSession(true) }} style={({ pressed }) => [styles.sheetRow, pressed && { backgroundColor: p.hover }]}>
+                    <Text style={[typeScale.settingsRow, { color: p.ink }]}>{t('Reconnect session')}</Text>
+                  </Pressable>
+                  <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: p.line }} />
+                </>
+              ) : null}
+              <Pressable accessibilityRole="button" onPress={() => void handleOpenExternal()} style={({ pressed }) => [styles.sheetRow, pressed && { backgroundColor: p.hover }]}>
+                <Text style={[typeScale.settingsRow, { color: p.ink }]}>{t('Open in browser')}</Text>
+              </Pressable>
+              <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: p.line }} />
+              <Pressable accessibilityRole="button" onPress={() => setMenuOpen(false)} style={({ pressed }) => [styles.sheetRow, pressed && { backgroundColor: p.hover }]}>
+                <Text style={[typeScale.settingsRow, { color: p.ink3 }]}>{t('Cancel')}</Text>
+              </Pressable>
+            </View>
+          </Pressable>
+        </Modal>
+      ) : null}
     </View>
   )
 }
 
 const styles = StyleSheet.create({
-  head: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 10, paddingBottom: 8 },
   back: { width: 44, height: 40, alignItems: 'center', justifyContent: 'center' },
-  input: { minHeight: 84, borderRadius: radius.input, borderWidth: 1, padding: 10, fontSize: 14, textAlignVertical: 'top' },
-  primary: { height: 44, borderRadius: radius.input, alignItems: 'center', justifyContent: 'center' },
+  iconBtn: { width: 38, height: 40, alignItems: 'center', justifyContent: 'center' },
+  retryBtn: { paddingHorizontal: 20, paddingVertical: 9, borderRadius: 10 },
+  scrim: { flex: 1, backgroundColor: 'rgba(0,0,0,0.32)', justifyContent: 'flex-end', paddingBottom: 24 },
+  sheet: { marginHorizontal: 12, borderRadius: 16, borderWidth: StyleSheet.hairlineWidth, overflow: 'hidden' },
+  sheetRow: { paddingVertical: 15, paddingHorizontal: 18 },
 })

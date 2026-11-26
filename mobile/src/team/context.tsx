@@ -16,16 +16,17 @@ export interface TeamCtx {
   call: (endpoint: string, payload?: unknown) => Promise<unknown>
   refresh?: () => void
   computer: SavedComputer | null
+  identity?: PhoneIdentity | null
   hello?: { api: number | null; capabilities: string[]; boot: string; seq: number } | null
   onFeed?: (handler: (event: string, data: any) => void) => () => void
 }
 
-const Ctx = createContext<TeamCtx>({ team: null, online: false, error: null, call: async () => { throw offline() }, computer: null })
+const Ctx = createContext<TeamCtx>({ team: null, online: false, error: null, call: async () => { throw offline() }, computer: null, identity: null })
 export const useTeam = () => useContext(Ctx)
 
 export function TeamProvider({ computer, identity, children }: { computer: SavedComputer; identity: PhoneIdentity; children: ReactNode }) {
   const link = useTeamLink(computer, identity)
-  const value = useMemo<TeamCtx>(() => ({ team: link.team, online: link.online, linked: link.linked, error: link.error, call: link.call, refresh: link.refresh, computer, hello: link.hello, onFeed: link.onFeed }), [link.team, link.online, link.linked, link.error, link.call, link.refresh, link.hello, link.onFeed, computer])
+  const value = useMemo<TeamCtx>(() => ({ team: link.team, online: link.online, linked: link.linked, error: link.error, call: link.call, refresh: link.refresh, computer, identity, hello: link.hello, onFeed: link.onFeed }), [link.team, link.online, link.linked, link.error, link.call, link.refresh, link.hello, link.onFeed, computer, identity])
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>
 }
 

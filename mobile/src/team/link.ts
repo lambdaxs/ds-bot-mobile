@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AppState } from 'react-native'
 import type { RpcClient } from '../../../link/src/index.ts'
-import { callBot, callBotState, openLink, type TeamState } from '../connection.ts'
+import { callBot, callBotState, openLink, type Bot, type TeamState } from '../connection.ts'
 import { ensureUnlock } from './gate'
 import { createNoticeCursor, type NoticeCursorAnswer } from './notices.ts'
 import { OPTIMISTIC, optimistic, withWrites, type Write } from './optimistic.ts'
+import { applyTailFallbacks, fetchBotTailFromParts, type BotTail, type TailChatPage } from './tail-fallback.ts'
 import { t } from '../ui/i18n.ts'
 import type { PhoneIdentity, SavedComputer } from '../store.ts'
 
@@ -31,6 +32,10 @@ const PENDING_MUTATING = new Set([
 // (`avatars: 'ref'` on `state`, then the `avatar` endpoint per new ref).
 const photoCache = new Map<string, string>()
 const photoFetching = new Set<string>()
+// Fallback lastAt/preview recovered from archived parts when a Bot just rolled
+// over into a fresh empty part and the host reports `lastAt: 0, preview: ''`.
+const tailCache = new Map<string, BotTail | null>()
+const tailFetching = new Set<string>()
 
 export interface Hello { api: number | null; capabilities: string[]; boot: string; seq: number }
 export type FeedHandler = (event: string, data: any) => void
@@ -109,6 +114,30 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity) {
     return bots.every((bot, index) => bot === team.bots[index]) ? team : { ...team, bots }
   }
 
+  function fetchTail(bot: Bot, key: string) {
+    if (tailFetching.has(key)) return
+    const client = clientRef.current
+    const partsCount = bot.parts?.length ?? 0
+    if (client === undefined || partsCount <= 0) return
+    tailFetching.add(key)
+    void fetchBotTailFromParts(
+      cursor => callBot<TailChatPage>(client, 'chat', { botId: bot.id, cursor, steps: false }),
+      partsCount,
+    )
+      .then(result => {
+        tailCache.set(key, result)
+        if (clientRef.current === client) {
+          setTeam(prev => (prev === null ? prev : fillTails(prev)))
+        }
+      })
+      .catch(() => {})
+      .finally(() => tailFetching.delete(key))
+  }
+
+  function fillTails(team: TeamState): TeamState {
+    return applyTailFallbacks(team, hostRef.current, tailCache, fetchTail)
+  }
+
   // One place every state answer goes through. An older in-flight poll must
   // not overwrite a newer write reply.
   const apply = useCallback((next: TeamState) => {
@@ -117,7 +146,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity) {
     if (typeof next.liveKey === 'string') liveKey.current = next.liveKey
     setTeam(prev => {
       const merged = next.unchanged === true && prev !== null ? { ...prev, ...next } : next
-      return fillPhotos(withWrites(merged, writes.current), prev)
+      return fillTails(fillPhotos(withWrites(merged, writes.current), prev))
     })
   }, [])
 

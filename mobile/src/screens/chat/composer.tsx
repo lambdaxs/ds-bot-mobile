@@ -1,12 +1,17 @@
 import * as Haptics from 'expo-haptics'
 import * as ImagePicker from 'expo-image-picker'
 import { manipulateAsync, SaveFormat } from 'expo-image-manipulator'
-import { useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import { ActivityIndicator, Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import type { Bot } from '../../connection.ts'
 import { t } from '../../ui/i18n.ts'
 import { ArrowUpIcon, CloseIcon, PlusIcon, StopIcon } from '../../ui/icons.tsx'
-import { radius, shadow, type as typeScale, type Palette } from '../../ui/tokens.ts'
+import { Avatar } from '../../ui/marks.tsx'
+import { radius, shadow, type as typeScale, useTheme, type Palette } from '../../ui/tokens.ts'
+
+export interface ComposerMention { id: string; name: string; role?: string; bot?: Bot }
+export interface ComposerCommand { id: string; label: string; desc?: string; insert?: string; onRun?: () => void }
 
 // A photo ready to send: shown from `uri`, sent as base64 JPEG.
 export interface Photo { uri: string; mediaType: string; data: string }
@@ -26,10 +31,12 @@ async function prepare(asset: ImagePicker.ImagePickerAsset): Promise<Photo> {
 // shadow; send is a 36px accent circle. While the Bot runs and the draft is
 // empty a stop button shows instead of send. "+" adds photos when the
 // computer takes them.
-export function Composer({ name, running, canStop, canAttach, onSend, onStop, p }: {
+export const Composer = memo(function Composer({ name, running, canStop, canAttach, onSend, onStop, p, mentions, commands }: {
   name: string; running: boolean; canStop: boolean; canAttach: boolean
   onSend: (text: string, photos: Photo[]) => Promise<void>; onStop: () => void; p: Palette
+  mentions?: ComposerMention[]; commands?: ComposerCommand[]
 }) {
+  const { dark } = useTheme()
   const [text, setText] = useState('')
   const [photos, setPhotos] = useState<Photo[]>([])
   const [preparing, setPreparing] = useState(false)
@@ -41,6 +48,36 @@ export function Composer({ name, running, canStop, canAttach, onSend, onStop, p 
   const bottom = Math.max(insets.bottom, 10)
   const draft = text.trim()
   const ready = (draft !== '' || photos.length > 0) && !preparing
+
+  const slashItems = useMemo(() => {
+    if (!commands || commands.length === 0) return []
+    if (!text.startsWith('/') || text.includes(' ') || text.includes('\n')) return []
+    const q = text.slice(1).toLowerCase()
+    return commands.filter(c => q === '' || c.id.toLowerCase().includes(q) || c.label.toLowerCase().includes(q) || (c.desc ?? '').toLowerCase().includes(q))
+  }, [commands, text])
+
+  const mentionState = useMemo(() => {
+    if (slashItems.length > 0 || !mentions || mentions.length === 0) return null
+    const match = text.match(/(^|\s)@([^\s@]*)$/)
+    if (!match) return null
+    const q = match[2].toLowerCase()
+    const list = mentions.filter(m => q === '' || m.name.toLowerCase().includes(q) || (m.role ?? '').toLowerCase().includes(q))
+    if (list.length === 0) return null
+    return { prefixLen: text.length - match[2].length - 1, list }
+  }, [slashItems.length, mentions, text])
+
+  const pickCommand = (cmd: ComposerCommand) => {
+    void Haptics.selectionAsync()
+    if (cmd.onRun) { setText(''); cmd.onRun(); return }
+    if (cmd.insert !== undefined) setText(`${cmd.insert} `)
+  }
+
+  const pickMention = (member: ComposerMention) => {
+    if (!mentionState) return
+    void Haptics.selectionAsync()
+    setText(`${text.slice(0, mentionState.prefixLen)}@${member.name} `)
+  }
+
   // The message shows in the chat at once; the composer is free for the next one.
   const send = () => {
     if (!ready) return
@@ -64,6 +101,35 @@ export function Composer({ name, running, canStop, canAttach, onSend, onStop, p 
   const multi = text.includes('\n') || text.length > 80 || photos.length > 0
   return (
     <View style={{ marginBottom: bottom }}>
+      {slashItems.length > 0 ? (
+        <View style={[styles.popup, { backgroundColor: p.card, borderColor: p.line2 }]}>
+          <Text style={[typeScale.caption, styles.popupTitle, { color: p.ink3 }]}>{t('Quick commands')}</Text>
+          <ScrollView style={{ maxHeight: 200 }} keyboardShouldPersistTaps="handled">
+            {slashItems.map(cmd => (
+              <Pressable key={cmd.id} accessibilityRole="button" onPress={() => pickCommand(cmd)}
+                style={({ pressed }) => [styles.popupRow, { backgroundColor: pressed ? p.hover : 'transparent' }]}>
+                <Text style={[typeScale.small, { color: p.accent, fontWeight: '600' }]}>/{cmd.id}</Text>
+                <Text style={[typeScale.small, { color: p.ink, fontWeight: '500' }]} numberOfLines={1}>{cmd.label}</Text>
+                {cmd.desc ? <Text style={[typeScale.caption, { color: p.ink3, flex: 1 }]} numberOfLines={1}>{cmd.desc}</Text> : null}
+              </Pressable>
+            ))}
+          </ScrollView>
+        </View>
+      ) : mentionState !== null ? (
+        <View style={[styles.popup, { backgroundColor: p.card, borderColor: p.line2 }]}>
+          <Text style={[typeScale.caption, styles.popupTitle, { color: p.ink3 }]}>{t('Mention a member')}</Text>
+          <ScrollView style={{ maxHeight: 200 }} keyboardShouldPersistTaps="handled">
+            {mentionState.list.map(member => (
+              <Pressable key={member.id} accessibilityRole="button" onPress={() => pickMention(member)}
+                style={({ pressed }) => [styles.popupRow, { backgroundColor: pressed ? p.hover : 'transparent' }]}>
+                {member.bot ? <Avatar bot={member.bot} dark={dark} size={24} ring={p.card} /> : null}
+                <Text style={[typeScale.small, { color: p.ink, fontWeight: '500' }]} numberOfLines={1}>{member.name}</Text>
+                {member.role ? <Text style={[typeScale.caption, { color: p.ink3, flex: 1 }]} numberOfLines={1}>{member.role}</Text> : null}
+              </Pressable>
+            ))}
+          </ScrollView>
+        </View>
+      ) : null}
       {pickError !== null ? <Text style={[typeScale.small, { color: p.danger, textAlign: 'center', marginBottom: 4 }]}>{pickError}</Text> : null}
       <View style={[styles.card, { backgroundColor: p.card, borderRadius: multi ? radius.composerLong : radius.composer, borderColor: p.line2 }]}>
         {photos.length > 0 || preparing ? (
@@ -101,9 +167,12 @@ export function Composer({ name, running, canStop, canAttach, onSend, onStop, p 
       </View>
     </View>
   )
-}
+})
 
 const styles = StyleSheet.create({
+  popup: { marginHorizontal: 12, marginBottom: 6, borderRadius: 16, borderWidth: 0.5, paddingVertical: 6, ...shadow(2) },
+  popupTitle: { paddingHorizontal: 14, paddingTop: 2, paddingBottom: 4 },
+  popupRow: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 14, minHeight: 40, paddingVertical: 6 },
   card: { marginHorizontal: 12, paddingHorizontal: 7.5, paddingVertical: 7.5, borderWidth: 0.5, ...shadow(1) },
   line: { flexDirection: 'row', alignItems: 'flex-end' },
   photos: { gap: 8, paddingHorizontal: 6, paddingTop: 6, paddingBottom: 8 },

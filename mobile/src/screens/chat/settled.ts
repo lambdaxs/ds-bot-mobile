@@ -22,6 +22,22 @@ export interface RelayReplyData {
 
 export const stripLongNote = (text: string) => text.replace(/^\[A long message: \d+ characters\.[^\]\n]*\]\r?\n/, '')
 
+export function stripMarkdownPreview(text: string): string {
+  return text
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/(^|\s)\*([^*\n]+)\*(?=\s|$|[.,!?;:，。！？；：])/g, '$1$2')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/^\s{0,3}(?:#{1,6}\s+|>\s+|[-*+]\s+)/gm, '')
+    .replace(/\*\*|__/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
 // Host previews come from historyEntry/replyText, which frame card replies as
 // "[Browser handoff] …" or "[Answer to question card] …" for compaction context.
 export function cleanPreview(raw?: string): string | undefined {
@@ -30,13 +46,14 @@ export function cleanPreview(raw?: string): string | undefined {
   const handoff = /^\[Browser handoff\]\s*([^\s—]+)(?:\s*—\s*(.+?))?\s+Answer:\s*\S+$/s.exec(text)
   if (handoff !== null) {
     const title = handoffTitleOf(handoff[1])
-    return handoff[2] ? `${title} · ${handoff[2].trim()}` : title
+    return handoff[2] ? `${title} · ${stripMarkdownPreview(handoff[2])}` : title
   }
   const qAnswer = /^\[Answer to question card\]\s*(.+?)\s+Answer:\s*(.+)$/s.exec(text)
-  if (qAnswer !== null) return qAnswer[2].trim() === '(skipped)' ? qAnswer[1].trim() : qAnswer[2].trim()
+  if (qAnswer !== null) return stripMarkdownPreview(qAnswer[2].trim() === '(skipped)' ? qAnswer[1] : qAnswer[2]) || undefined
   const qCard = /^\[Question card\]\s*(.+?)(?:\s+Options:\s*.+)?$/s.exec(text)
-  if (qCard !== null) return qCard[1].trim()
-  return text
+  if (qCard !== null) return stripMarkdownPreview(qCard[1]) || undefined
+  const cleaned = stripMarkdownPreview(text)
+  return cleaned === '' ? undefined : cleaned
 }
 
 export function settledQuestionPicks(

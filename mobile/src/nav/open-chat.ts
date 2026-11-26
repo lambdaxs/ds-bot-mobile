@@ -1,11 +1,22 @@
-import { StackActions, type NavigationAction, type NavigationState, type PartialState } from '@react-navigation/core'
+import { CommonActions, StackActions, type NavigationAction, type NavigationState, type PartialState } from '@react-navigation/core'
 import type { ChatTarget } from '../screens/TeamList.tsx'
 
-// Components outside Stack.Navigator (the drawer and the notice banner) receive the
-// NavigationContainer ref, which exposes CommonActions and dispatch but not stack
-// helpers like popTo. Dispatching StackActions.popTo works from both the container
-// and any screen or modal sheet inside the stack.
-export function openChat(navigation: { dispatch: (action: NavigationAction) => void }, target?: ChatTarget) {
+type OpenChatNav = {
+  dispatch: (action: NavigationAction) => void
+  getState?: () => NavigationState | PartialState<NavigationState> | undefined
+}
+
+// Opens a chat from either the root tabs, a modal sheet (Needs / Settings), a pushed
+// detail screen, or the top NoticeBanner. Keeps `Tabs` at the root when `Chat` is not
+// yet in the stack, and pops/updates `Chat` in place when it already is.
+export function openChat(navigation: OpenChatNav, target?: ChatTarget) {
+  const routes = navigation.getState?.()?.routes
+  const hasChat = Array.isArray(routes) && routes.some(route => route.name === 'Chat')
+  const topName = Array.isArray(routes) && routes.length > 0 ? routes[routes.length - 1]?.name : undefined
+  if (!hasChat && topName === 'Tabs') {
+    navigation.dispatch(CommonActions.navigate('Chat', target))
+    return
+  }
   navigation.dispatch(StackActions.popTo('Chat', target, target === undefined ? { merge: true } : undefined))
 }
 
