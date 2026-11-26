@@ -1,12 +1,18 @@
 // The phone app ships with DS Bot and carries its version. Android installs an update
 // only over a lower versionCode, so the code grows with the version, and a pre-release
 // (0.4.0-rc.1) stays below its release (0.4.0).
+const { existsSync } = require('node:fs')
+const { join } = require('node:path')
+
 let version = '0.3.10'
 try {
   version = require('../ds-bot/package.json').version
 } catch {
   // Isolated prebuild checks (e.g. expo-harmony build) copy mobile/ without ../ds-bot.
 }
+
+const localHarmonySigning = join(__dirname, '.harmony-signing.json5')
+const harmonySigningConfigFile = existsSync(localHarmonySigning) ? './.harmony-signing.json5' : undefined
 
 function versionCode(text) {
   const match = /^(\d+)\.(\d+)\.(\d+)(?:-[a-z]+\.(\d+))?$/.exec(text)
@@ -24,7 +30,11 @@ module.exports = ({ config }) => ({
   ...config,
   version,
   android: { ...config.android, versionCode: versionCode(version) },
-  harmony: { ...config.harmony, versionCode: versionCode(version) },
+  harmony: {
+    ...config.harmony,
+    versionCode: versionCode(version),
+    ...(harmonySigningConfigFile === undefined ? {} : { signingConfigFile: harmonySigningConfigFile }),
+  },
   ios: {
     ...config.ios,
     buildNumber: (process.env.DS_BOT_IOS_BUILD_NUMBER ?? version).trim(),

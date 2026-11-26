@@ -9,7 +9,7 @@
       "harmony"
     ],
     "harmony": {
-      "bundleName": "com.xiaos.dsbot",
+      "bundleName": "com.xiaos.dsbot.harmony",
       "deviceTypes": [
         "phone",
         "tablet"
