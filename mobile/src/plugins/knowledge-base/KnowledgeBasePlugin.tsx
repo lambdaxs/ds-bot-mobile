@@ -14,6 +14,7 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native'
 import * as Clipboard from 'expo-clipboard'
@@ -37,12 +38,17 @@ import { mobileRpcCall } from '../api.ts'
 import type { NativePluginProps } from '../registry.ts'
 import {
   TASK_STATUS_META,
+  ancestorFolderPaths,
   buildRecursiveFolderCounts,
   countReadableChars,
   extractMasscodeAssetNames,
+  flattenKbTree,
   formatKbDate,
   insertMarkdownAt,
+  isKbSplitLayout,
   normalizeTaskStatus,
+  pruneExpandedPathsAfterDelete,
+  remapExpandedPathsAfterRename,
   rewriteMasscodeImages,
   sortFolders,
   sortNotes,
@@ -53,6 +59,7 @@ import {
   type KbSearchHit,
   type KbTrashEntry,
   type KbTreeResponse,
+  type KbTreeRow,
   type TaskStatus,
 } from './kb-model.ts'
 
@@ -135,6 +142,39 @@ function TrashGlyph({ color, size = 17 }: { color: string; size?: number }) {
   )
 }
 
+function ChevronDownGlyph({ color, size = 14 }: { color: string; size?: number }) {
+  return (
+    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+      <Path
+        d="M6.5 9.5L12 15l5.5-5.5"
+        stroke={color}
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </Svg>
+  )
+}
+
+function SidebarGlyph({ color, collapsed, size = 19 }: { color: string; collapsed: boolean; size?: number }) {
+  return (
+    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+      <Path
+        d="M4.5 5.5h15a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17V7a1.5 1.5 0 0 1 1.5-1.5Z"
+        stroke={color}
+        strokeWidth={1.7}
+        strokeLinejoin="round"
+      />
+      <Path d="M9.5 5.5v13" stroke={color} strokeWidth={1.7} />
+      {collapsed ? (
+        <Path d="M13 10l2.2 2-2.2 2" stroke={color} strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" />
+      ) : (
+        <Path d="M15.2 10L13 12l2.2 2" stroke={color} strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" />
+      )}
+    </Svg>
+  )
+}
+
 function TaskBox({ status, onPress }: { status: TaskStatus; onPress?: () => void }) {
   const meta = TASK_STATUS_META[status]
   return (
@@ -160,25 +200,28 @@ function TaskBox({ status, onPress }: { status: TaskStatus; onPress?: () => void
   )
 }
 
-function renderFolderIcon(icon: string | null, svgMap: Record<string, string>, tint: string) {
+function renderFolderIcon(icon: string | null, svgMap: Record<string, string>, tint: string, size = 19) {
   const raw = (icon ?? '').trim()
   if (raw !== '') {
     if (raw.startsWith('material:')) {
       const xml = svgMap[raw]
       if (xml) {
         const tinted = xml.includes('fill=') ? xml : xml.replace('<svg ', `<svg fill="${tint}" `)
-        return <SvgXml xml={tinted} width={19} height={19} color={tint} />
+        return <SvgXml xml={tinted} width={size} height={size} color={tint} />
       }
     } else if (!raw.startsWith('lucide:')) {
-      return <Text style={{ fontSize: 17 }}>{raw}</Text>
+      return <Text style={{ fontSize: Math.max(13, size - 2) }}>{raw}</Text>
     }
   }
-  return <FolderGlyph color={tint} />
+  return <FolderGlyph color={tint} size={size} />
 }
 
 export function KnowledgeBasePlugin({ computer, identity, refreshSeq }: NativePluginProps) {
   const { p, dark } = useTheme()
   const insets = useSafeAreaInsets()
+  const { width: winWidth, height: winHeight } = useWindowDimensions()
+  const isSplit = isKbSplitLayout(winWidth, winHeight)
+  const sidebarWidth = Math.min(340, Math.max(272, Math.round(winWidth * 0.3)))
   const accent = ACCENT
 
   const [folders, setFolders] = useState<KbFolder[]>([])
@@ -189,6 +232,8 @@ export function KnowledgeBasePlugin({ computer, identity, refreshSeq }: NativePl
   const [mode, setMode] = useState<ViewMode>('all')
   const [taskFilter, setTaskFilter] = useState<TaskFilter>('all')
   const [folderPath, setFolderPath] = useState('')
+  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set())
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
 
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
@@ -237,10 +282,38 @@ export function KnowledgeBasePlugin({ computer, identity, refreshSeq }: NativePl
   const [busyLabel, setBusyLabel] = useState<string | null>(null)
 
   const mountedRef = useRef(true)
+  const noteLoadSeqRef = useRef(0)
   const assetCacheRef = useRef<Record<string, string>>({})
   const iconSvgsRef = useRef<Record<string, string>>({})
   const foldersRef = useRef<KbFolder[]>([])
   const notesRef = useRef<KbNoteSummary[]>([])
+
+  const toggleFolderExpanded = useCallback((path: string) => {
+    setExpandedFolders(prev => {
+      const next = new Set(prev)
+      if (next.has(path)) next.delete(path)
+      else next.add(path)
+      return next
+    })
+  }, [])
+
+  const expandFolderAncestors = useCallback((targetFolderPath: string) => {
+    const ancestors = ancestorFolderPaths(targetFolderPath)
+    if (ancestors.length === 0) return
+    setExpandedFolders(prev => {
+      let changed = false
+      for (const a of ancestors) {
+        if (!prev.has(a)) {
+          changed = true
+          break
+        }
+      }
+      if (!changed) return prev
+      const next = new Set(prev)
+      for (const a of ancestors) next.add(a)
+      return next
+    })
+  }, [])
 
   useEffect(() => {
     mountedRef.current = true
@@ -469,6 +542,7 @@ export function KnowledgeBasePlugin({ computer, identity, refreshSeq }: NativePl
 
   const openNote = useCallback(
     async (path: string, startInEdit = false) => {
+      const seq = (noteLoadSeqRef.current += 1)
       setOpenNotePath(path)
       setNoteDetail(null)
       setNoteLoading(true)
@@ -476,18 +550,18 @@ export function KnowledgeBasePlugin({ computer, identity, refreshSeq }: NativePl
       setNoteMenuOpen(false)
       try {
         const detail = await rpc<KbNoteDetail>('note', { path })
-        if (!mountedRef.current) return
+        if (!mountedRef.current || noteLoadSeqRef.current !== seq) return
         setNoteDetail(detail)
         setDraftName(detail.meta.name)
         setDraftBody(detail.body)
         setSelection({ start: detail.body.length, end: detail.body.length })
         void loadNoteAssets(detail.body)
       } catch (err) {
-        if (!mountedRef.current) return
+        if (!mountedRef.current || noteLoadSeqRef.current !== seq) return
         Alert.alert('打开笔记失败', err instanceof Error ? err.message : String(err))
         setOpenNotePath(null)
       } finally {
-        if (mountedRef.current) setNoteLoading(false)
+        if (mountedRef.current && noteLoadSeqRef.current === seq) setNoteLoading(false)
       }
     },
     [rpc, loadNoteAssets],
@@ -561,6 +635,33 @@ export function KnowledgeBasePlugin({ computer, identity, refreshSeq }: NativePl
       }
     },
     [noteDetail, draftName, draftBody, rpc, loadNoteAssets, loadTree, openNote],
+  )
+
+  const selectNote = useCallback(
+    (path: string, startInEdit = false) => {
+      if (openNotePath === path && !startInEdit && noteDetail !== null) return
+      if (editing && isDirty && openNotePath !== path) {
+        Alert.alert('有未保存的修改', '切换笔记前要保存当前修改吗？', [
+          { text: '继续编辑', style: 'cancel' },
+          {
+            text: '放弃并切换',
+            style: 'destructive',
+            onPress: () => { void openNote(path, startInEdit) },
+          },
+          {
+            text: '保存并切换',
+            onPress: () => {
+              void saveCurrentNote().then(ok => {
+                if (ok && mountedRef.current) void openNote(path, startInEdit)
+              })
+            },
+          },
+        ])
+        return
+      }
+      void openNote(path, startInEdit)
+    },
+    [openNotePath, noteDetail, editing, isDirty, openNote, saveCurrentNote],
   )
 
   const closeNoteModal = useCallback(() => {
@@ -711,6 +812,12 @@ export function KnowledgeBasePlugin({ computer, identity, refreshSeq }: NativePl
                   if (folderPath === folder.path || folderPath.startsWith(`${folder.path}/`)) {
                     setFolderPath(folder.parentPath)
                   }
+                  setExpandedFolders(prev => pruneExpandedPathsAfterDelete(prev, folder.path))
+                  if (openNotePath && openNotePath.startsWith(`${folder.path}/`)) {
+                    setEditing(false)
+                    setOpenNotePath(null)
+                    setNoteDetail(null)
+                  }
                   await loadTree(false)
                 } catch (err) {
                   Alert.alert('删除失败', err instanceof Error ? err.message : String(err))
@@ -723,7 +830,7 @@ export function KnowledgeBasePlugin({ computer, identity, refreshSeq }: NativePl
         ],
       )
     },
-    [rpc, folderPath, loadTree],
+    [rpc, folderPath, openNotePath, loadTree],
   )
 
   const openPrompt = (cfg: NonNullable<typeof promptDialog>) => {
@@ -731,9 +838,15 @@ export function KnowledgeBasePlugin({ computer, identity, refreshSeq }: NativePl
     setPromptDialog(cfg)
   }
 
-  const promptCreateNote = (asTask: boolean) => {
+  const promptCreateNote = (asTask: boolean, explicitFolder?: string) => {
     setAddSheetOpen(false)
-    const targetFolder = mode === 'all' ? folderPath : ''
+    const targetFolder = explicitFolder !== undefined
+      ? explicitFolder
+      : isSplit
+        ? ''
+        : mode === 'all'
+          ? folderPath
+          : ''
     openPrompt({
       title: asTask ? '新建任务' : '新建笔记',
       placeholder: asTask ? '输入任务标题' : '输入笔记标题',
@@ -747,15 +860,22 @@ export function KnowledgeBasePlugin({ computer, identity, refreshSeq }: NativePl
           body: `# ${title}\n\n`,
           asTask,
         })
+        if (targetFolder) expandFolderAncestors(targetFolder)
         await loadTree(false)
         void openNote(created.path, true)
       },
     })
   }
 
-  const promptCreateFolder = () => {
+  const promptCreateFolder = (explicitParent?: string) => {
     setAddSheetOpen(false)
-    const parent = mode === 'all' ? folderPath : ''
+    const parent = explicitParent !== undefined
+      ? explicitParent
+      : isSplit
+        ? ''
+        : mode === 'all'
+          ? folderPath
+          : ''
     openPrompt({
       title: '新建文件夹',
       placeholder: '输入文件夹名称',
@@ -764,6 +884,7 @@ export function KnowledgeBasePlugin({ computer, identity, refreshSeq }: NativePl
       kind: '文件夹',
       onSubmit: async (name) => {
         await rpc('folder/create', { parentPath: parent, name })
+        if (parent) expandFolderAncestors(parent)
         await loadTree(false)
       },
     })
@@ -796,6 +917,12 @@ export function KnowledgeBasePlugin({ computer, identity, refreshSeq }: NativePl
       onSubmit: async (name) => {
         const res = await rpc<{ path: string }>('folder/rename', { path: folder.path, name })
         if (folderPath === folder.path) setFolderPath(res.path)
+        setExpandedFolders(prev => remapExpandedPathsAfterRename(prev, folder.path, res.path))
+        if (openNotePath && openNotePath.startsWith(`${folder.path}/`)) {
+          const nextNotePath = `${res.path}${openNotePath.slice(folder.path.length)}`
+          setOpenNotePath(nextNotePath)
+          setNoteDetail(prev => (prev ? { ...prev, path: nextNotePath } : prev))
+        }
         await loadTree(false)
       },
     })
@@ -920,6 +1047,11 @@ export function KnowledgeBasePlugin({ computer, identity, refreshSeq }: NativePl
     ]
   }, [searchHits, mode, trash, notes, taskFilter, folders, folderPath, recursiveCounts])
 
+  const treeRows = useMemo<KbTreeRow[]>(
+    () => flattenKbTree(folders, notes, expandedFolders, recursiveCounts),
+    [folders, notes, expandedFolders, recursiveCounts],
+  )
+
   const renderedMarkdown = useMemo(() => {
     const source = editing ? draftBody : (noteDetail?.body ?? '')
     return rewriteMasscodeImages(source, noteAssets)
@@ -927,8 +1059,814 @@ export function KnowledgeBasePlugin({ computer, identity, refreshSeq }: NativePl
 
   const canvas = dark ? p.main : p.sidebar
 
+  const renderNoteMenuModal = () => (
+    <Modal visible={noteMenuOpen} transparent animationType="fade" onRequestClose={() => setNoteMenuOpen(false)}>
+      <Pressable style={styles.scrim} onPress={() => setNoteMenuOpen(false)}>
+        <View style={[styles.sheet, { backgroundColor: p.card, borderColor: p.line, marginBottom: Math.max(insets.bottom, 12) }]}>
+          {noteDetail ? (
+            <>
+              <Pressable
+                onPress={() => {
+                  setNoteMenuOpen(false)
+                  promptRenameNote(noteDetail.path, noteDetail.meta.name)
+                }}
+                style={styles.sheetRow}
+              >
+                <Text style={[typeScale.settingsRow, { color: p.ink }]}>重命名</Text>
+              </Pressable>
+              <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: p.line }} />
+              <Pressable
+                onPress={() => {
+                  setNoteMenuOpen(false)
+                  const curFolder = noteDetail.path.includes('/')
+                    ? noteDetail.path.slice(0, noteDetail.path.lastIndexOf('/'))
+                    : ''
+                  setMoveTarget({ kind: 'note', path: noteDetail.path, name: noteDetail.meta.name, currentFolder: curFolder })
+                }}
+                style={styles.sheetRow}
+              >
+                <Text style={[typeScale.settingsRow, { color: p.ink }]}>移动到其他文件夹</Text>
+              </Pressable>
+              <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: p.line }} />
+              <Pressable
+                onPress={() => {
+                  setNoteMenuOpen(false)
+                  void toggleNoteKind(noteDetail.path, noteDetail.meta.isTask)
+                }}
+                style={styles.sheetRow}
+              >
+                <Text style={[typeScale.settingsRow, { color: p.ink }]}>
+                  {noteDetail.meta.isTask ? '转为普通笔记' : '转为任务笔记'}
+                </Text>
+              </Pressable>
+              <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: p.line }} />
+              <Pressable
+                onPress={() => {
+                  setNoteMenuOpen(false)
+                  void Clipboard.setStringAsync(noteDetail.body).then(() => {
+                    Alert.alert('已复制', 'Markdown 正文已复制到剪贴板')
+                  })
+                }}
+                style={styles.sheetRow}
+              >
+                <Text style={[typeScale.settingsRow, { color: p.ink }]}>复制 Markdown 正文</Text>
+              </Pressable>
+              <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: p.line }} />
+              <Pressable
+                onPress={() => {
+                  setNoteMenuOpen(false)
+                  void Share.share({ title: noteDetail.meta.name, message: `# ${noteDetail.meta.name}\n\n${noteDetail.body}` })
+                }}
+                style={styles.sheetRow}
+              >
+                <Text style={[typeScale.settingsRow, { color: p.ink }]}>系统分享</Text>
+              </Pressable>
+              <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: p.line }} />
+              <Pressable
+                onPress={() => {
+                  setNoteMenuOpen(false)
+                  deleteNoteToTrash(noteDetail.path, noteDetail.meta.name)
+                }}
+                style={styles.sheetRow}
+              >
+                <Text style={[typeScale.settingsRow, { color: p.danger }]}>移入回收站</Text>
+              </Pressable>
+            </>
+          ) : null}
+        </View>
+      </Pressable>
+    </Modal>
+  )
+
+  const renderNotePane = (embedded: boolean) => (
+    <KeyboardAvoidingView
+      style={{ flex: 1, backgroundColor: p.main }}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+    >
+      {/* Reader / Editor Header */}
+      <View
+        style={[
+          styles.readerHeader,
+          {
+            paddingTop: embedded ? 8 : insets.top + 8,
+            backgroundColor: p.main,
+            borderBottomColor: p.line,
+          },
+        ]}
+      >
+        {embedded ? (
+          <Pressable
+            onPress={() => setSidebarCollapsed(v => !v)}
+            hitSlop={10}
+            accessibilityRole="button"
+            accessibilityLabel={sidebarCollapsed ? '展开目录' : '收起目录'}
+            style={({ pressed }) => [
+              styles.headerIconBtn,
+              styles.sidebarToggleBtn,
+              {
+                backgroundColor: sidebarCollapsed ? `${accent}18` : 'transparent',
+                opacity: pressed ? 0.75 : 1,
+              },
+            ]}
+          >
+            <SidebarGlyph color={sidebarCollapsed ? accent : p.ink2} collapsed={sidebarCollapsed} />
+          </Pressable>
+        ) : (
+          <Pressable onPress={closeNoteModal} hitSlop={10} style={styles.headerIconBtn}>
+            <ChevronLeftIcon size={22} color={p.ink} />
+          </Pressable>
+        )}
+
+        <View style={{ flex: 1, minWidth: 0, marginHorizontal: 8 }}>
+          {openNotePath !== null ? (
+            <>
+              <Text numberOfLines={1} style={[typeScale.headerTitle, { color: p.ink, fontSize: 16 }]}>
+                {editing ? '编辑笔记' : (noteDetail?.meta.name ?? '加载中…')}
+              </Text>
+              {noteDetail ? (
+                <Text numberOfLines={1} style={[typeScale.caption, { color: p.ink3 }]}>
+                  {noteDetail.path.includes('/') ? noteDetail.path.slice(0, noteDetail.path.lastIndexOf('/')) : '根目录'}
+                  {' · '}
+                  {countReadableChars(editing ? draftBody : noteDetail.body)} 字
+                </Text>
+              ) : null}
+            </>
+          ) : (
+            <Text numberOfLines={1} style={[typeScale.caption, { color: p.ink3 }]}>
+              {sidebarCollapsed ? '目录已收起 · 点击左侧图标展开' : '知识库阅读区'}
+            </Text>
+          )}
+        </View>
+
+        {noteDetail ? (
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            {!editing ? (
+              <>
+                <Pressable
+                  onPress={() => void toggleNoteFavorite(noteDetail.path, noteDetail.meta.isFavorites, noteDetail.mtimeMs)}
+                  hitSlop={8}
+                  style={styles.headerIconBtn}
+                >
+                  <StarGlyph
+                    filled={noteDetail.meta.isFavorites}
+                    color={noteDetail.meta.isFavorites ? '#f59e0b' : p.ink3}
+                  />
+                </Pressable>
+                <Pressable
+                  onPress={() => setEditing(true)}
+                  style={[styles.primaryChipBtn, { backgroundColor: `${accent}18` }]}
+                >
+                  <EditGlyph color={accent} size={14} />
+                  <Text style={[typeScale.caption, { color: accent, fontWeight: '700' }]}>编辑</Text>
+                </Pressable>
+                <Pressable onPress={() => setNoteMenuOpen(true)} hitSlop={8} style={styles.headerIconBtn}>
+                  <DotsIcon size={20} color={p.ink} />
+                </Pressable>
+              </>
+            ) : (
+              <>
+                <Pressable
+                  onPress={() => setEditing(false)}
+                  style={[styles.primaryChipBtn, { backgroundColor: p.card, borderWidth: StyleSheet.hairlineWidth, borderColor: p.line }]}
+                >
+                  <Text style={[typeScale.caption, { color: p.ink2, fontWeight: '600' }]}>预览</Text>
+                </Pressable>
+                <Pressable
+                  disabled={saving}
+                  onPress={() => {
+                    void saveCurrentNote().then(ok => {
+                      if (ok && mountedRef.current) setEditing(false)
+                    })
+                  }}
+                  style={[styles.primaryChipBtn, { backgroundColor: accent, opacity: saving ? 0.6 : 1 }]}
+                >
+                  {saving ? (
+                    <ActivityIndicator size="small" color="#fff" />
+                  ) : (
+                    <Text style={[typeScale.caption, { color: '#fff', fontWeight: '700' }]}>保存</Text>
+                  )}
+                </Pressable>
+              </>
+            )}
+          </View>
+        ) : null}
+      </View>
+
+      {/* Reader / Editor Body */}
+      {embedded && openNotePath === null ? (
+        <View style={styles.splitEmptyPane}>
+          <View style={[styles.splitEmptyBadge, { backgroundColor: `${accent}14` }]}>
+            <NoteGlyph color={accent} size={30} />
+          </View>
+          <Text style={[typeScale.headerTitle, { color: p.ink, fontSize: 17, marginTop: 14 }]}>
+            选择一篇笔记开始阅读
+          </Text>
+          <Text style={[typeScale.caption, { color: p.ink3, marginTop: 6, textAlign: 'center', lineHeight: 20 }]}>
+            在左侧目录展开文件夹下钻，点击具体笔记即可在此展示内容
+          </Text>
+          <Pressable
+            onPress={() => promptCreateNote(false, '')}
+            style={[styles.emptyBtn, { backgroundColor: `${accent}1A`, borderColor: `${accent}55`, marginTop: 18 }]}
+          >
+            <Text style={[typeScale.caption, { color: accent, fontWeight: '600' }]}>+ 在根目录新建笔记</Text>
+          </Pressable>
+        </View>
+      ) : noteLoading || !noteDetail ? (
+        <View style={styles.center}>
+          <ActivityIndicator color={accent} />
+          <Text style={[typeScale.caption, { color: p.ink3, marginTop: 10 }]}>正在读取笔记…</Text>
+        </View>
+      ) : editing ? (
+        <>
+          <View style={[styles.titleEditWrap, { borderBottomColor: p.line, paddingHorizontal: embedded ? 28 : 16 }]}>
+            <TextInput
+              value={draftName}
+              onChangeText={setDraftName}
+              placeholder="笔记标题"
+              placeholderTextColor={p.ink3}
+              style={[styles.titleEditInput, { color: p.ink }]}
+            />
+          </View>
+          <TextInput
+            value={draftBody}
+            onChangeText={setDraftBody}
+            onSelectionChange={e => setSelection(e.nativeEvent.selection)}
+            multiline
+            textAlignVertical="top"
+            placeholder="开始用 Markdown 记录…"
+            placeholderTextColor={p.ink3}
+            style={[
+              styles.bodyEditor,
+              {
+                color: p.ink,
+                paddingHorizontal: embedded ? 28 : 16,
+                fontFamily: Platform.OS === 'ios' ? 'Menlo' : MONO,
+              },
+            ]}
+          />
+          <View
+            style={[
+              styles.toolbar,
+              {
+                backgroundColor: p.card,
+                borderTopColor: p.line,
+                paddingBottom: Math.max(insets.bottom, 6),
+              },
+            ]}
+          >
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              style={{ flexGrow: 0, flexShrink: 0 }}
+              contentContainerStyle={{ gap: 6, paddingHorizontal: 10, alignItems: 'center' }}
+            >
+              {[
+                { label: 'H2', onPress: () => applySnippet('\n## ', '', '小标题') },
+                { label: '粗体', onPress: () => applySnippet('**', '**', '文字') },
+                { label: '列表', onPress: () => applySnippet('\n- ', '', '条目') },
+                { label: '待办', onPress: () => applySnippet('\n- [ ] ', '', '待办事项') },
+                { label: '代码', onPress: () => applySnippet('`', '`', 'code') },
+                { label: '代码块', onPress: () => applySnippet('\n```\n', '\n```\n', '') },
+                { label: '引用', onPress: () => applySnippet('\n> ', '', '引用内容') },
+              ].map(btn => (
+                <Pressable
+                  key={btn.label}
+                  onPress={btn.onPress}
+                  style={[styles.toolBtn, { backgroundColor: p.main, borderColor: p.line }]}
+                >
+                  <Text style={[typeScale.caption, { color: p.ink, fontWeight: '600' }]}>{btn.label}</Text>
+                </Pressable>
+              ))}
+              <Pressable
+                disabled={uploadingImage}
+                onPress={() => void insertImageFromLibrary()}
+                style={[styles.toolBtn, { backgroundColor: `${accent}18`, borderColor: `${accent}55` }]}
+              >
+                <Text style={[typeScale.caption, { color: accent, fontWeight: '700' }]}>
+                  {uploadingImage ? '上传中…' : '插入图片'}
+                </Text>
+              </Pressable>
+            </ScrollView>
+          </View>
+        </>
+      ) : (
+        <ScrollView
+          style={{ flex: 1 }}
+          contentContainerStyle={{
+            paddingHorizontal: embedded ? 32 : 16,
+            paddingTop: embedded ? 20 : 16,
+            paddingBottom: Math.max(insets.bottom, 24) + 32,
+          }}
+        >
+          <View style={embedded ? styles.splitReaderInner : undefined}>
+            {/* Note meta strip */}
+            <View style={styles.readerMetaCard}>
+              {noteDetail.meta.isTask ? (
+                <Pressable
+                  onPress={() => void cycleTaskStatus(noteDetail.path, noteDetail.meta.taskStatus)}
+                  style={[
+                    styles.statusBadge,
+                    {
+                      backgroundColor: TASK_STATUS_META[normalizeTaskStatus(noteDetail.meta.taskStatus)].bg,
+                    },
+                  ]}
+                >
+                  <TaskBox
+                    status={normalizeTaskStatus(noteDetail.meta.taskStatus)}
+                    onPress={() => void cycleTaskStatus(noteDetail.path, noteDetail.meta.taskStatus)}
+                  />
+                  <Text
+                    style={[
+                      typeScale.caption,
+                      {
+                        color: TASK_STATUS_META[normalizeTaskStatus(noteDetail.meta.taskStatus)].color,
+                        fontWeight: '700',
+                      },
+                    ]}
+                  >
+                    {TASK_STATUS_META[normalizeTaskStatus(noteDetail.meta.taskStatus)].label}（点此切换）
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              {noteDetail.meta.tags.map(tag => (
+                <View key={tag} style={[styles.pillTag, { backgroundColor: `${accent}16`, paddingHorizontal: 8, paddingVertical: 3 }]}>
+                  <Text style={[typeScale.caption, { color: accent }]}>#{tag}</Text>
+                </View>
+              ))}
+
+              <Text style={[typeScale.caption, { color: p.ink3 }]}>
+                更新于 {formatKbDate(noteDetail.meta.updatedAt ?? noteDetail.mtimeMs)}
+              </Text>
+            </View>
+
+            {renderedMarkdown.trim() === '' ? (
+              <Pressable onPress={() => setEditing(true)} style={{ paddingVertical: 40, alignItems: 'center' }}>
+                <Text style={[typeScale.settingsRow, { color: p.ink3 }]}>这篇笔记还是空的，点这里开始写…</Text>
+              </Pressable>
+            ) : (
+              <Markdown
+                text={renderedMarkdown}
+                p={p}
+                textColor={p.ink}
+                bg={p.main}
+                fontSize={16}
+                lineHeight={26}
+              />
+            )}
+          </View>
+        </ScrollView>
+      )}
+    </KeyboardAvoidingView>
+  )
+
+  const renderTreeSidebar = () => {
+    const showTree = searchHits === null && mode === 'all'
+    return (
+      <View
+        style={[
+          styles.sidebarPane,
+          {
+            width: sidebarWidth + insets.left,
+            paddingLeft: insets.left,
+            backgroundColor: canvas,
+            borderRightColor: p.line,
+          },
+        ]}
+      >
+        {/* Compact Search + New (+) */}
+        <View style={[styles.topRow, styles.sidebarTopRow]}>
+          <View style={[styles.searchBox, styles.sidebarSearchBox, { backgroundColor: p.card, borderColor: p.line }]}>
+            <SearchIcon size={14} color={p.ink3} />
+            <TextInput
+              value={query}
+              onChangeText={setQuery}
+              placeholder="搜索标题或正文…"
+              placeholderTextColor={p.ink3}
+              style={[styles.searchInput, { color: p.ink, fontSize: 13.5 }]}
+              returnKeyType="search"
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+            {searching ? <ActivityIndicator size="small" color={accent} /> : null}
+            {query !== '' && !searching ? (
+              <Pressable onPress={() => setQuery('')} hitSlop={8}>
+                <CloseIcon size={14} color={p.ink3} />
+              </Pressable>
+            ) : null}
+          </View>
+          <Pressable
+            onPress={() => setAddSheetOpen(true)}
+            accessibilityLabel="新建"
+            style={({ pressed }) => [styles.addBtn, styles.sidebarAddBtn, { backgroundColor: accent, opacity: pressed ? 0.85 : 1 }]}
+          >
+            <PlusIcon size={17} color="#fff" />
+          </Pressable>
+        </View>
+
+        {/* Mode tabs (hidden while searching) */}
+        {searchHits === null ? (
+          <View style={[styles.chipBarWrap, { marginBottom: 6 }]}>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={[styles.modeRow, { paddingHorizontal: 10, gap: 6 }]}
+              style={styles.horizontalStrip}
+            >
+              {([
+                { id: 'all', label: `全部 (${notes.length})` },
+                { id: 'tasks', label: `任务 (${taskCounts.all})` },
+                { id: 'favorites', label: `收藏 (${favCount})` },
+                { id: 'trash', label: '回收站' },
+              ] as Array<{ id: ViewMode; label: string }>).map(tab => {
+                const active = mode === tab.id
+                return (
+                  <Pressable
+                    key={tab.id}
+                    onPress={() => setMode(tab.id)}
+                    style={[
+                      styles.modeChip,
+                      styles.sidebarModeChip,
+                      {
+                        backgroundColor: active ? accent : p.card,
+                        borderColor: active ? accent : p.line,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        typeScale.caption,
+                        { color: active ? '#fff' : p.ink2, fontWeight: active ? '700' : '500', includeFontPadding: false },
+                      ]}
+                    >
+                      {tab.label}
+                    </Text>
+                  </Pressable>
+                )
+              })}
+            </ScrollView>
+          </View>
+        ) : (
+          <View style={[styles.searchMeta, { paddingHorizontal: 12 }]}>
+            <Text style={[typeScale.caption, { color: p.ink3 }]}>
+              全文检索「{query.trim()}」· 命中 {searchHits.length} 篇
+            </Text>
+          </View>
+        )}
+
+        {/* Sub-bar for tasks or trash */}
+        {searchHits === null && mode === 'tasks' ? (
+          <View style={[styles.chipBarWrap, { marginBottom: 6 }]}>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={[styles.crumbsRow, { paddingHorizontal: 10 }]}
+              style={styles.horizontalStrip}
+            >
+              {([
+                { id: 'all', label: `全部 ${taskCounts.all}` },
+                { id: 'todo', label: `待办 ${taskCounts.todo}` },
+                { id: 'doing', label: `进行中 ${taskCounts.doing}` },
+                { id: 'done', label: `已完成 ${taskCounts.done}` },
+              ] as Array<{ id: TaskFilter; label: string }>).map(f => {
+                const active = taskFilter === f.id
+                return (
+                  <Pressable
+                    key={f.id}
+                    onPress={() => setTaskFilter(f.id)}
+                    style={[
+                      styles.crumbChip,
+                      {
+                        marginRight: 6,
+                        backgroundColor: active ? `${accent}1A` : p.card,
+                        borderColor: active ? accent : p.line,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        typeScale.caption,
+                        { color: active ? accent : p.ink2, fontWeight: active ? '600' : '400', includeFontPadding: false },
+                      ]}
+                    >
+                      {f.label}
+                    </Text>
+                  </Pressable>
+                )
+              })}
+            </ScrollView>
+          </View>
+        ) : null}
+
+        {searchHits === null && mode === 'trash' && trash.length > 0 ? (
+          <View style={[styles.trashBar, { paddingHorizontal: 12 }]}>
+            <Text style={[typeScale.caption, { color: p.ink3 }]}>共 {trash.length} 篇</Text>
+            <Pressable
+              onPress={() => {
+                Alert.alert('清空回收站', `确定永久删除全部 ${trash.length} 篇笔记吗？此操作无法撤销。`, [
+                  { text: '取消', style: 'cancel' },
+                  {
+                    text: '清空',
+                    style: 'destructive',
+                    onPress: () => {
+                      void (async () => {
+                        setBusyLabel('正在清空回收站…')
+                        try {
+                          await rpc('trash/empty')
+                          setTrash([])
+                        } catch (err) {
+                          Alert.alert('清空失败', err instanceof Error ? err.message : String(err))
+                        } finally {
+                          if (mountedRef.current) setBusyLabel(null)
+                        }
+                      })()
+                    },
+                  },
+                ])
+              }}
+            >
+              <Text style={[typeScale.caption, { color: p.danger, fontWeight: '600' }]}>清空回收站</Text>
+            </Pressable>
+          </View>
+        ) : null}
+
+        {error ? (
+          <Pressable
+            onPress={() => void loadTree(true)}
+            style={[styles.errorBanner, { marginHorizontal: 10, backgroundColor: `${p.danger}16`, borderColor: `${p.danger}44` }]}
+          >
+            <Text numberOfLines={2} style={[typeScale.caption, { color: p.danger, flex: 1 }]}>连接失败：{error}</Text>
+            <Text style={[typeScale.caption, { color: p.danger, fontWeight: '700' }]}>重试</Text>
+          </Pressable>
+        ) : null}
+
+        {/* Tree / Filtered list */}
+        {(loading && notes.length === 0 && folders.length === 0) || (mode === 'trash' && trashLoading && trash.length === 0) ? (
+          <View style={styles.center}>
+            <ActivityIndicator color={accent} />
+            <Text style={[typeScale.caption, { color: p.ink3, marginTop: 10 }]}>正在同步知识库…</Text>
+          </View>
+        ) : showTree ? (
+          <FlatList<KbTreeRow>
+            data={treeRows}
+            keyExtractor={item => (item.kind === 'folder' ? `tf:${item.folder.path}` : `tn:${item.note.path}`)}
+            contentContainerStyle={{ paddingHorizontal: 6, paddingTop: 2, paddingBottom: Math.max(insets.bottom, 16) + 20 }}
+            refreshControl={
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={() => {
+                  setRefreshing(true)
+                  void loadTree(false, true)
+                }}
+                tintColor={accent}
+              />
+            }
+            ListEmptyComponent={
+              <View style={styles.center}>
+                <Text style={[typeScale.caption, { color: p.ink3 }]}>知识库还没有内容</Text>
+                <Pressable
+                  onPress={() => promptCreateNote(false, '')}
+                  style={[styles.emptyBtn, { backgroundColor: `${accent}1A`, borderColor: `${accent}55` }]}
+                >
+                  <Text style={[typeScale.caption, { color: accent, fontWeight: '600' }]}>+ 新建一篇笔记</Text>
+                </Pressable>
+              </View>
+            }
+            renderItem={({ item }) => {
+              const indent = Math.min(item.depth, 6) * 16
+              if (item.kind === 'folder') {
+                const { folder, expanded, hasChildren, totalNotes } = item
+                return (
+                  <Pressable
+                    onPress={() => toggleFolderExpanded(folder.path)}
+                    onLongPress={() => setActionItem({ kind: 'folder', folder })}
+                    style={({ pressed }) => [
+                      styles.treeRow,
+                      {
+                        paddingLeft: 6 + indent,
+                        backgroundColor: pressed ? p.hover : 'transparent',
+                      },
+                    ]}
+                  >
+                    <View style={styles.treeChevronWrap}>
+                      {expanded ? (
+                        <ChevronDownGlyph size={14} color={hasChildren ? p.ink2 : p.ink3} />
+                      ) : (
+                        <ChevronRightIcon size={14} color={hasChildren ? p.ink2 : p.ink3} />
+                      )}
+                    </View>
+                    <View style={styles.treeIconWrap}>
+                      {renderFolderIcon(folder.icon, iconSvgs, accent, 16)}
+                    </View>
+                    <Text numberOfLines={1} style={[styles.treeFolderLabel, { color: p.ink }]}>
+                      {folder.name}
+                    </Text>
+                    <Text style={[styles.treeCountText, { color: p.ink3 }]}>{totalNotes}</Text>
+                    <Pressable
+                      onPress={() => setActionItem({ kind: 'folder', folder })}
+                      hitSlop={6}
+                      style={styles.treeMoreBtn}
+                    >
+                      <DotsIcon size={15} color={p.ink3} />
+                    </Pressable>
+                  </Pressable>
+                )
+              }
+
+              const { note } = item
+              const isSelected = openNotePath === note.path
+              const status = note.isTask ? normalizeTaskStatus(note.taskStatus) : null
+              return (
+                <Pressable
+                  onPress={() => selectNote(note.path, false)}
+                  onLongPress={() => setActionItem({ kind: 'note', note })}
+                  style={({ pressed }) => [
+                    styles.treeRow,
+                    {
+                      paddingLeft: 6 + indent + 18,
+                      backgroundColor: isSelected ? `${accent}18` : pressed ? p.hover : 'transparent',
+                    },
+                  ]}
+                >
+                  {isSelected ? <View style={[styles.treeActiveBar, { backgroundColor: accent }]} /> : null}
+                  {note.isTask && status ? (
+                    <View style={{ marginRight: 6 }}>
+                      <TaskBox status={status} onPress={() => void cycleTaskStatus(note.path, status)} />
+                    </View>
+                  ) : (
+                    <View style={styles.treeIconWrap}>
+                      <NoteGlyph color={isSelected ? accent : p.ink3} size={15} />
+                    </View>
+                  )}
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.treeNoteLabel,
+                      {
+                        color: isSelected ? accent : status === 'done' ? p.ink3 : p.ink,
+                        fontWeight: isSelected ? '600' : '400',
+                        textDecorationLine: status === 'done' ? 'line-through' : 'none',
+                      },
+                    ]}
+                  >
+                    {note.name}
+                  </Text>
+                  {note.isFavorites ? <StarGlyph filled color="#f59e0b" size={12} /> : null}
+                  <Pressable
+                    onPress={() => setActionItem({ kind: 'note', note })}
+                    hitSlop={6}
+                    style={styles.treeMoreBtn}
+                  >
+                    <DotsIcon size={15} color={isSelected ? accent : p.ink3} />
+                  </Pressable>
+                </Pressable>
+              )
+            }}
+          />
+        ) : (
+          <FlatList<ListRow>
+            data={rows}
+            keyExtractor={(item, idx) =>
+              item.kind === 'folder' ? `sf:${item.folder.path}` : item.kind === 'note' ? `sn:${item.note.path}` : `st:${item.entry.path}:${idx}`
+            }
+            contentContainerStyle={{ paddingHorizontal: 10, paddingTop: 2, paddingBottom: Math.max(insets.bottom, 16) + 20 }}
+            refreshControl={
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={() => {
+                  setRefreshing(true)
+                  if (mode === 'trash') void loadTrash().finally(() => setRefreshing(false))
+                  else void loadTree(false, true)
+                }}
+                tintColor={accent}
+              />
+            }
+            ListEmptyComponent={
+              <View style={styles.center}>
+                <Text style={[typeScale.caption, { color: p.ink3 }]}>
+                  {searchHits !== null
+                    ? '没有搜到匹配的笔记'
+                    : mode === 'trash'
+                      ? '回收站是空的'
+                      : mode === 'favorites'
+                        ? '还没有收藏的笔记'
+                        : '当前筛选下没有任务'}
+                </Text>
+              </View>
+            }
+            renderItem={({ item }) => {
+              if (item.kind === 'trash') {
+                const { entry } = item
+                return (
+                  <View style={[styles.sidebarCard, { backgroundColor: p.card, borderColor: p.line }]}>
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text numberOfLines={1} style={[typeScale.caption, { color: p.ink, fontWeight: '600', fontSize: 13.5 }]}>
+                        {entry.name}
+                      </Text>
+                      <Text numberOfLines={1} style={[typeScale.caption, { color: p.ink3, marginTop: 2 }]}>
+                        {entry.folderPath || '根目录'}
+                      </Text>
+                    </View>
+                    <Pressable
+                      onPress={() => {
+                        void (async () => {
+                          setBusyLabel('正在恢复…')
+                          try {
+                            await rpc('trash/restore', { path: entry.path })
+                            await Promise.all([loadTrash(), loadTree(false)])
+                          } catch (err) {
+                            Alert.alert('恢复失败', err instanceof Error ? err.message : String(err))
+                          } finally {
+                            if (mountedRef.current) setBusyLabel(null)
+                          }
+                        })()
+                      }}
+                      style={[styles.trashActionBtn, { backgroundColor: `${accent}18` }]}
+                    >
+                      <Text style={[typeScale.caption, { color: accent, fontWeight: '600' }]}>恢复</Text>
+                    </Pressable>
+                  </View>
+                )
+              }
+              if (item.kind !== 'note') return null
+              const { note, snippet } = item
+              const isSelected = openNotePath === note.path
+              const status = note.isTask ? normalizeTaskStatus(note.taskStatus) : null
+              const statusMeta = status ? TASK_STATUS_META[status] : null
+              return (
+                <Pressable
+                  onPress={() => selectNote(note.path, false)}
+                  onLongPress={() => setActionItem({ kind: 'note', note })}
+                  style={({ pressed }) => [
+                    styles.sidebarCard,
+                    {
+                      backgroundColor: isSelected ? `${accent}16` : p.card,
+                      borderColor: isSelected ? accent : p.line,
+                      opacity: pressed ? 0.85 : 1,
+                    },
+                  ]}
+                >
+                  {note.isTask && status ? (
+                    <TaskBox status={status} onPress={() => void cycleTaskStatus(note.path, status)} />
+                  ) : null}
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          typeScale.caption,
+                          {
+                            fontSize: 13.5,
+                            color: isSelected ? accent : status === 'done' ? p.ink3 : p.ink,
+                            fontWeight: '600',
+                            flexShrink: 1,
+                            textDecorationLine: status === 'done' ? 'line-through' : 'none',
+                          },
+                        ]}
+                      >
+                        {note.name}
+                      </Text>
+                      {note.isFavorites ? <StarGlyph filled color="#f59e0b" size={12} /> : null}
+                    </View>
+                    {snippet ? (
+                      <Text numberOfLines={2} style={[typeScale.caption, { color: p.ink2, marginTop: 2, lineHeight: 16 }]}>
+                        {snippet}
+                      </Text>
+                    ) : null}
+                    <View style={styles.metaLine}>
+                      {statusMeta ? (
+                        <View style={[styles.pillTag, { backgroundColor: statusMeta.bg }]}>
+                          <Text style={{ fontSize: 10, fontWeight: '600', color: statusMeta.color }}>{statusMeta.label}</Text>
+                        </View>
+                      ) : null}
+                      {note.folderPath ? (
+                        <Text numberOfLines={1} style={[typeScale.caption, { color: p.ink3, maxWidth: 110 }]}>
+                          {note.folderPath}
+                        </Text>
+                      ) : null}
+                      <Text style={[typeScale.caption, { color: p.ink3 }]}>
+                        {formatKbDate(note.updatedAt ?? note.mtimeMs)}
+                      </Text>
+                    </View>
+                  </View>
+                </Pressable>
+              )
+            }}
+          />
+        )}
+      </View>
+    )
+  }
+
   return (
     <View style={{ flex: 1, backgroundColor: canvas }}>
+      {isSplit ? (
+        <View style={styles.splitContainer}>
+          {!sidebarCollapsed ? renderTreeSidebar() : null}
+          <View style={[styles.splitDetailPane, { paddingRight: insets.right }]}>{renderNotePane(true)}</View>
+        </View>
+      ) : (
+        <>
       {/* Top Search + New button */}
       <View style={styles.topRow}>
         <View style={[styles.searchBox, { backgroundColor: p.card, borderColor: p.line }]}>
@@ -1358,322 +2296,22 @@ export function KnowledgeBasePlugin({ computer, identity, refreshSeq }: NativePl
         />
       )}
 
-      {/* Fullscreen Native Note Reader / Editor Modal */}
+      {/* Fullscreen Native Note Reader / Editor Modal (portrait / phone only) */}
       <Modal
-        visible={openNotePath !== null}
+        visible={!isSplit && openNotePath !== null}
         animationType="slide"
         onRequestClose={closeNoteModal}
         statusBarTranslucent
       >
         <GestureHandlerRootView style={{ flex: 1, backgroundColor: p.main }}>
-          <KeyboardAvoidingView
-            style={{ flex: 1 }}
-            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-          >
-            {/* Header */}
-            <View
-              style={[
-                styles.readerHeader,
-                {
-                  paddingTop: insets.top + 8,
-                  backgroundColor: p.main,
-                  borderBottomColor: p.line,
-                },
-              ]}
-            >
-              <Pressable onPress={closeNoteModal} hitSlop={10} style={styles.headerIconBtn}>
-                <ChevronLeftIcon size={22} color={p.ink} />
-              </Pressable>
-
-              <View style={{ flex: 1, minWidth: 0, marginHorizontal: 6 }}>
-                <Text numberOfLines={1} style={[typeScale.headerTitle, { color: p.ink, fontSize: 16 }]}>
-                  {editing ? '编辑笔记' : (noteDetail?.meta.name ?? '加载中…')}
-                </Text>
-                {noteDetail ? (
-                  <Text numberOfLines={1} style={[typeScale.caption, { color: p.ink3 }]}>
-                    {noteDetail.path.includes('/') ? noteDetail.path.slice(0, noteDetail.path.lastIndexOf('/')) : '根目录'}
-                    {' · '}
-                    {countReadableChars(editing ? draftBody : noteDetail.body)} 字
-                  </Text>
-                ) : null}
-              </View>
-
-              {noteDetail ? (
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                  {!editing ? (
-                    <>
-                      <Pressable
-                        onPress={() => void toggleNoteFavorite(noteDetail.path, noteDetail.meta.isFavorites, noteDetail.mtimeMs)}
-                        hitSlop={8}
-                        style={styles.headerIconBtn}
-                      >
-                        <StarGlyph
-                          filled={noteDetail.meta.isFavorites}
-                          color={noteDetail.meta.isFavorites ? '#f59e0b' : p.ink3}
-                        />
-                      </Pressable>
-                      <Pressable
-                        onPress={() => setEditing(true)}
-                        style={[styles.primaryChipBtn, { backgroundColor: `${accent}18` }]}
-                      >
-                        <EditGlyph color={accent} size={14} />
-                        <Text style={[typeScale.caption, { color: accent, fontWeight: '700' }]}>编辑</Text>
-                      </Pressable>
-                      <Pressable onPress={() => setNoteMenuOpen(true)} hitSlop={8} style={styles.headerIconBtn}>
-                        <DotsIcon size={20} color={p.ink} />
-                      </Pressable>
-                    </>
-                  ) : (
-                    <>
-                      <Pressable
-                        onPress={() => setEditing(false)}
-                        style={[styles.primaryChipBtn, { backgroundColor: p.card, borderWidth: StyleSheet.hairlineWidth, borderColor: p.line }]}
-                      >
-                        <Text style={[typeScale.caption, { color: p.ink2, fontWeight: '600' }]}>预览</Text>
-                      </Pressable>
-                      <Pressable
-                        disabled={saving}
-                        onPress={() => {
-                          void saveCurrentNote().then(ok => {
-                            if (ok && mountedRef.current) setEditing(false)
-                          })
-                        }}
-                        style={[styles.primaryChipBtn, { backgroundColor: accent, opacity: saving ? 0.6 : 1 }]}
-                      >
-                        {saving ? (
-                          <ActivityIndicator size="small" color="#fff" />
-                        ) : (
-                          <Text style={[typeScale.caption, { color: '#fff', fontWeight: '700' }]}>保存</Text>
-                        )}
-                      </Pressable>
-                    </>
-                  )}
-                </View>
-              ) : null}
-            </View>
-
-            {/* Body */}
-            {noteLoading || !noteDetail ? (
-              <View style={styles.center}>
-                <ActivityIndicator color={accent} />
-                <Text style={[typeScale.caption, { color: p.ink3, marginTop: 10 }]}>正在读取笔记…</Text>
-              </View>
-            ) : editing ? (
-              <>
-                <View style={[styles.titleEditWrap, { borderBottomColor: p.line }]}>
-                  <TextInput
-                    value={draftName}
-                    onChangeText={setDraftName}
-                    placeholder="笔记标题"
-                    placeholderTextColor={p.ink3}
-                    style={[styles.titleEditInput, { color: p.ink }]}
-                  />
-                </View>
-                <TextInput
-                  value={draftBody}
-                  onChangeText={setDraftBody}
-                  onSelectionChange={e => setSelection(e.nativeEvent.selection)}
-                  multiline
-                  textAlignVertical="top"
-                  placeholder="开始用 Markdown 记录…"
-                  placeholderTextColor={p.ink3}
-                  style={[
-                    styles.bodyEditor,
-                    {
-                      color: p.ink,
-                      fontFamily: Platform.OS === 'ios' ? 'Menlo' : MONO,
-                    },
-                  ]}
-                />
-                {/* Markdown shortcut bar above keyboard */}
-                <View
-                  style={[
-                    styles.toolbar,
-                    {
-                      backgroundColor: p.card,
-                      borderTopColor: p.line,
-                      paddingBottom: Math.max(insets.bottom, 6),
-                    },
-                  ]}
-                >
-                  <ScrollView
-                    horizontal
-                    showsHorizontalScrollIndicator={false}
-                    style={{ flexGrow: 0, flexShrink: 0 }}
-                    contentContainerStyle={{ gap: 6, paddingHorizontal: 10, alignItems: 'center' }}
-                  >
-                    {[
-                      { label: 'H2', onPress: () => applySnippet('\n## ', '', '小标题') },
-                      { label: '粗体', onPress: () => applySnippet('**', '**', '文字') },
-                      { label: '列表', onPress: () => applySnippet('\n- ', '', '条目') },
-                      { label: '待办', onPress: () => applySnippet('\n- [ ] ', '', '待办事项') },
-                      { label: '代码', onPress: () => applySnippet('`', '`', 'code') },
-                      { label: '代码块', onPress: () => applySnippet('\n```\n', '\n```\n', '') },
-                      { label: '引用', onPress: () => applySnippet('\n> ', '', '引用内容') },
-                    ].map(btn => (
-                      <Pressable
-                        key={btn.label}
-                        onPress={btn.onPress}
-                        style={[styles.toolBtn, { backgroundColor: p.main, borderColor: p.line }]}
-                      >
-                        <Text style={[typeScale.caption, { color: p.ink, fontWeight: '600' }]}>{btn.label}</Text>
-                      </Pressable>
-                    ))}
-                    <Pressable
-                      disabled={uploadingImage}
-                      onPress={() => void insertImageFromLibrary()}
-                      style={[styles.toolBtn, { backgroundColor: `${accent}18`, borderColor: `${accent}55` }]}
-                    >
-                      <Text style={[typeScale.caption, { color: accent, fontWeight: '700' }]}>
-                        {uploadingImage ? '上传中…' : '插入图片'}
-                      </Text>
-                    </Pressable>
-                  </ScrollView>
-                </View>
-              </>
-            ) : (
-              <ScrollView
-                style={{ flex: 1 }}
-                contentContainerStyle={{ padding: 16, paddingBottom: Math.max(insets.bottom, 24) + 32 }}
-              >
-                {/* Note meta strip */}
-                <View style={styles.readerMetaCard}>
-                  {noteDetail.meta.isTask ? (
-                    <Pressable
-                      onPress={() => void cycleTaskStatus(noteDetail.path, noteDetail.meta.taskStatus)}
-                      style={[
-                        styles.statusBadge,
-                        {
-                          backgroundColor: TASK_STATUS_META[normalizeTaskStatus(noteDetail.meta.taskStatus)].bg,
-                        },
-                      ]}
-                    >
-                      <TaskBox
-                        status={normalizeTaskStatus(noteDetail.meta.taskStatus)}
-                        onPress={() => void cycleTaskStatus(noteDetail.path, noteDetail.meta.taskStatus)}
-                      />
-                      <Text
-                        style={[
-                          typeScale.caption,
-                          {
-                            color: TASK_STATUS_META[normalizeTaskStatus(noteDetail.meta.taskStatus)].color,
-                            fontWeight: '700',
-                          },
-                        ]}
-                      >
-                        {TASK_STATUS_META[normalizeTaskStatus(noteDetail.meta.taskStatus)].label}（点此切换）
-                      </Text>
-                    </Pressable>
-                  ) : null}
-
-                  {noteDetail.meta.tags.map(tag => (
-                    <View key={tag} style={[styles.pillTag, { backgroundColor: `${accent}16`, paddingHorizontal: 8, paddingVertical: 3 }]}>
-                      <Text style={[typeScale.caption, { color: accent }]}>#{tag}</Text>
-                    </View>
-                  ))}
-
-                  <Text style={[typeScale.caption, { color: p.ink3 }]}>
-                    更新于 {formatKbDate(noteDetail.meta.updatedAt ?? noteDetail.mtimeMs)}
-                  </Text>
-                </View>
-
-                {renderedMarkdown.trim() === '' ? (
-                  <Pressable onPress={() => setEditing(true)} style={{ paddingVertical: 40, alignItems: 'center' }}>
-                    <Text style={[typeScale.settingsRow, { color: p.ink3 }]}>这篇笔记还是空的，点这里开始写…</Text>
-                  </Pressable>
-                ) : (
-                  <Markdown
-                    text={renderedMarkdown}
-                    p={p}
-                    textColor={p.ink}
-                    bg={p.main}
-                    fontSize={16}
-                    lineHeight={26}
-                  />
-                )}
-              </ScrollView>
-            )}
-          </KeyboardAvoidingView>
-
-          {/* Reader more menu */}
-          <Modal visible={noteMenuOpen} transparent animationType="fade" onRequestClose={() => setNoteMenuOpen(false)}>
-            <Pressable style={styles.scrim} onPress={() => setNoteMenuOpen(false)}>
-              <View style={[styles.sheet, { backgroundColor: p.card, borderColor: p.line, marginBottom: Math.max(insets.bottom, 12) }]}>
-                {noteDetail ? (
-                  <>
-                    <Pressable
-                      onPress={() => {
-                        setNoteMenuOpen(false)
-                        promptRenameNote(noteDetail.path, noteDetail.meta.name)
-                      }}
-                      style={styles.sheetRow}
-                    >
-                      <Text style={[typeScale.settingsRow, { color: p.ink }]}>重命名</Text>
-                    </Pressable>
-                    <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: p.line }} />
-                    <Pressable
-                      onPress={() => {
-                        setNoteMenuOpen(false)
-                        const curFolder = noteDetail.path.includes('/')
-                          ? noteDetail.path.slice(0, noteDetail.path.lastIndexOf('/'))
-                          : ''
-                        setMoveTarget({ kind: 'note', path: noteDetail.path, name: noteDetail.meta.name, currentFolder: curFolder })
-                      }}
-                      style={styles.sheetRow}
-                    >
-                      <Text style={[typeScale.settingsRow, { color: p.ink }]}>移动到其他文件夹</Text>
-                    </Pressable>
-                    <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: p.line }} />
-                    <Pressable
-                      onPress={() => {
-                        setNoteMenuOpen(false)
-                        void toggleNoteKind(noteDetail.path, noteDetail.meta.isTask)
-                      }}
-                      style={styles.sheetRow}
-                    >
-                      <Text style={[typeScale.settingsRow, { color: p.ink }]}>
-                        {noteDetail.meta.isTask ? '转为普通笔记' : '转为任务笔记'}
-                      </Text>
-                    </Pressable>
-                    <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: p.line }} />
-                    <Pressable
-                      onPress={() => {
-                        setNoteMenuOpen(false)
-                        void Clipboard.setStringAsync(noteDetail.body).then(() => {
-                          Alert.alert('已复制', 'Markdown 正文已复制到剪贴板')
-                        })
-                      }}
-                      style={styles.sheetRow}
-                    >
-                      <Text style={[typeScale.settingsRow, { color: p.ink }]}>复制 Markdown 正文</Text>
-                    </Pressable>
-                    <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: p.line }} />
-                    <Pressable
-                      onPress={() => {
-                        setNoteMenuOpen(false)
-                        void Share.share({ title: noteDetail.meta.name, message: `# ${noteDetail.meta.name}\n\n${noteDetail.body}` })
-                      }}
-                      style={styles.sheetRow}
-                    >
-                      <Text style={[typeScale.settingsRow, { color: p.ink }]}>系统分享</Text>
-                    </Pressable>
-                    <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: p.line }} />
-                    <Pressable
-                      onPress={() => {
-                        setNoteMenuOpen(false)
-                        deleteNoteToTrash(noteDetail.path, noteDetail.meta.name)
-                      }}
-                      style={styles.sheetRow}
-                    >
-                      <Text style={[typeScale.settingsRow, { color: p.danger }]}>移入回收站</Text>
-                    </Pressable>
-                  </>
-                ) : null}
-              </View>
-            </Pressable>
-          </Modal>
+          {renderNotePane(false)}
+          {renderNoteMenuModal()}
         </GestureHandlerRootView>
       </Modal>
+        </>
+      )}
+
+      {isSplit ? renderNoteMenuModal() : null}
 
       {/* Add (+) action sheet */}
       <Modal visible={addSheetOpen} transparent animationType="fade" onRequestClose={() => setAddSheetOpen(false)}>
@@ -1682,7 +2320,7 @@ export function KnowledgeBasePlugin({ computer, identity, refreshSeq }: NativePl
             <Pressable onPress={() => promptCreateNote(false)} style={styles.sheetRow}>
               <Text style={[typeScale.settingsRow, { color: p.ink, fontWeight: '600' }]}>新建笔记</Text>
               <Text style={[typeScale.caption, { color: p.ink3, marginTop: 2 }]}>
-                保存到 {mode === 'all' && folderPath ? folderPath : '根目录'}
+                保存到 {!isSplit && mode === 'all' && folderPath ? folderPath : '根目录'}
               </Text>
             </Pressable>
             <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: p.line }} />
@@ -1691,7 +2329,7 @@ export function KnowledgeBasePlugin({ computer, identity, refreshSeq }: NativePl
               <Text style={[typeScale.caption, { color: p.ink3, marginTop: 2 }]}>带待办 / 进行中 / 已完成状态</Text>
             </Pressable>
             <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: p.line }} />
-            <Pressable onPress={promptCreateFolder} style={styles.sheetRow}>
+            <Pressable onPress={() => promptCreateFolder()} style={styles.sheetRow}>
               <Text style={[typeScale.settingsRow, { color: p.ink, fontWeight: '600' }]}>新建文件夹</Text>
             </Pressable>
           </View>
@@ -1772,6 +2410,28 @@ export function KnowledgeBasePlugin({ computer, identity, refreshSeq }: NativePl
                 <View style={[styles.sheetRow, { paddingBottom: 10 }]}>
                   <Text numberOfLines={1} style={[typeScale.caption, { color: p.ink3 }]}>文件夹：{actionItem.folder.name}</Text>
                 </View>
+                <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: p.line }} />
+                <Pressable
+                  onPress={() => {
+                    const f = actionItem.folder
+                    setActionItem(null)
+                    promptCreateNote(false, f.path)
+                  }}
+                  style={styles.sheetRow}
+                >
+                  <Text style={[typeScale.settingsRow, { color: p.ink }]}>在此新建笔记</Text>
+                </Pressable>
+                <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: p.line }} />
+                <Pressable
+                  onPress={() => {
+                    const f = actionItem.folder
+                    setActionItem(null)
+                    promptCreateFolder(f.path)
+                  }}
+                  style={styles.sheetRow}
+                >
+                  <Text style={[typeScale.settingsRow, { color: p.ink }]}>在此新建子文件夹</Text>
+                </Pressable>
                 <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: p.line }} />
                 <Pressable
                   onPress={() => {
@@ -2021,4 +2681,77 @@ const styles = StyleSheet.create({
   moveRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth },
   busyOverlay: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, backgroundColor: 'rgba(0,0,0,0.28)', alignItems: 'center', justifyContent: 'center' },
   busyCard: { paddingHorizontal: 24, paddingVertical: 20, borderRadius: 16, borderWidth: StyleSheet.hairlineWidth, alignItems: 'center', minWidth: 160 },
+  // Tablet landscape split-view & tree styles
+  splitContainer: { flex: 1, flexDirection: 'row' },
+  sidebarPane: { borderRightWidth: StyleSheet.hairlineWidth, flexShrink: 0 },
+  splitDetailPane: { flex: 1, minWidth: 0 },
+  sidebarToggleBtn: { borderRadius: 8 },
+  sidebarTopRow: { paddingHorizontal: 10, paddingTop: 10, paddingBottom: 6, gap: 8 },
+  sidebarSearchBox: { height: 36, borderRadius: 10, paddingHorizontal: 10, gap: 6 },
+  sidebarAddBtn: { width: 36, height: 36, borderRadius: 10 },
+  sidebarModeChip: { minHeight: 28, paddingHorizontal: 10, paddingVertical: 4 },
+  treeRow: {
+    position: 'relative',
+    flexDirection: 'row',
+    alignItems: 'center',
+    minHeight: 38,
+    paddingVertical: 6,
+    paddingRight: 4,
+    borderRadius: 9,
+    marginBottom: 2,
+  },
+  treeActiveBar: {
+    position: 'absolute',
+    left: 0,
+    top: 7,
+    bottom: 7,
+    width: 3,
+    borderRadius: 2,
+  },
+  treeChevronWrap: {
+    width: 18,
+    height: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 2,
+  },
+  treeIconWrap: {
+    width: 22,
+    height: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 6,
+  },
+  treeFolderLabel: { flex: 1, fontSize: 13.5, fontWeight: '600', minWidth: 0 },
+  treeNoteLabel: { flex: 1, fontSize: 13.5, minWidth: 0 },
+  treeCountText: { fontSize: 11.5, marginLeft: 6, marginRight: 2, fontVariant: ['tabular-nums'] },
+  treeMoreBtn: { width: 26, height: 28, alignItems: 'center', justifyContent: 'center' },
+  sidebarCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    borderRadius: 11,
+    borderWidth: StyleSheet.hairlineWidth,
+    marginBottom: 6,
+  },
+  splitEmptyPane: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 36,
+  },
+  splitEmptyBadge: {
+    width: 64,
+    height: 64,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  splitReaderInner: {
+    width: '100%',
+    maxWidth: 820,
+    alignSelf: 'center',
+  },
 })

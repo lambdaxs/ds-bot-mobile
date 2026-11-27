@@ -1,11 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  ancestorFolderPaths,
   buildRecursiveFolderCounts,
   countReadableChars,
   extractMasscodeAssetNames,
+  flattenKbTree,
   formatKbDate,
   insertMarkdownAt,
+  isKbSplitLayout,
+  pruneExpandedPathsAfterDelete,
+  remapExpandedPathsAfterRename,
   rewriteMasscodeImages,
   sortFolders,
   sortNotes,
@@ -124,4 +129,80 @@ test('insertMarkdownAt wraps selection or inserts placeholder cleanly', () => {
 
 test('countReadableChars strips markdown syntax and whitespace', () => {
   assert.equal(countReadableChars('# 标题\n\n- **正文** ![](masscode://notes-asset/a.png)'), 4)
+})
+
+test('isKbSplitLayout activates only in wide landscape', () => {
+  // Tablet landscape
+  assert.equal(isKbSplitLayout(1180, 820), true)
+  assert.equal(isKbSplitLayout(720, 500), true)
+  // Tablet portrait (even though width >= 720) -> single column
+  assert.equal(isKbSplitLayout(820, 1180), false)
+  // Square -> single column
+  assert.equal(isKbSplitLayout(800, 800), false)
+  // Phone portrait / small phone landscape -> single column
+  assert.equal(isKbSplitLayout(390, 844), false)
+  assert.equal(isKbSplitLayout(667, 375), false)
+})
+
+test('flattenKbTree defaults all collapsed and expands nested folders on demand', () => {
+  const folders = [
+    mkFolder('work', 1),
+    mkFolder('work/2026', 1),
+    mkFolder('personal', 2),
+  ]
+  const notes = [
+    mkNote('root.md', { updatedAt: 100 }),
+    mkNote('work/plan.md', { updatedAt: 200 }),
+    mkNote('work/2026/q4.md', { updatedAt: 300 }),
+    mkNote('work/deleted.md', { isDeleted: true }),
+  ]
+
+  // All collapsed: only top-level folders + root notes
+  const collapsed = flattenKbTree(folders, notes, new Set())
+  assert.deepEqual(
+    collapsed.map(r => (r.kind === 'folder' ? `f:${r.folder.path}@${r.depth}:${r.expanded}:${r.hasChildren}:${r.totalNotes}` : `n:${r.note.path}@${r.depth}`)),
+    [
+      'f:work@0:false:true:2',
+      'f:personal@0:false:false:0',
+      'n:root.md@0',
+    ],
+  )
+
+  // Expand only 'work': shows 'work/2026' (collapsed) and 'work/plan.md'
+  const oneLevel = flattenKbTree(folders, notes, new Set(['work']))
+  assert.deepEqual(
+    oneLevel.map(r => (r.kind === 'folder' ? `f:${r.folder.path}@${r.depth}` : `n:${r.note.path}@${r.depth}`)),
+    [
+      'f:work@0',
+      'f:work/2026@1',
+      'n:work/plan.md@1',
+      'f:personal@0',
+      'n:root.md@0',
+    ],
+  )
+
+  // Expand 'work' and 'work/2026': drills down two levels
+  const twoLevels = flattenKbTree(folders, notes, new Set(['work', 'work/2026']))
+  assert.deepEqual(
+    twoLevels.map(r => (r.kind === 'folder' ? `f:${r.folder.path}@${r.depth}` : `n:${r.note.path}@${r.depth}`)),
+    [
+      'f:work@0',
+      'f:work/2026@1',
+      'n:work/2026/q4.md@2',
+      'n:work/plan.md@1',
+      'f:personal@0',
+      'n:root.md@0',
+    ],
+  )
+})
+
+test('ancestorFolderPaths, remapExpandedPathsAfterRename, and pruneExpandedPathsAfterDelete maintain tree state', () => {
+  assert.deepEqual(ancestorFolderPaths(''), [])
+  assert.deepEqual(ancestorFolderPaths('a/b/c'), ['a', 'a/b', 'a/b/c'])
+
+  const renamed = remapExpandedPathsAfterRename(new Set(['work', 'work/2026', 'personal']), 'work', 'job')
+  assert.deepEqual(Array.from(renamed).sort(), ['job', 'job/2026', 'personal'])
+
+  const pruned = pruneExpandedPathsAfterDelete(new Set(['work', 'work/2026', 'personal']), 'work')
+  assert.deepEqual(Array.from(pruned), ['personal'])
 })

@@ -213,6 +213,135 @@ export function countReadableChars(markdown: string): number {
   return plain.length
 }
 
+export const KB_SPLIT_MIN_WIDTH = 720
+
+/** Tablet split-view activates only in landscape on wide screens (width >= 720 and width > height). */
+export function isKbSplitLayout(width: number, height: number): boolean {
+  return Number.isFinite(width) && Number.isFinite(height) && width >= KB_SPLIT_MIN_WIDTH && width > height
+}
+
+export type KbTreeRow =
+  | {
+      kind: 'folder'
+      folder: KbFolder
+      depth: number
+      expanded: boolean
+      hasChildren: boolean
+      totalNotes: number
+    }
+  | {
+      kind: 'note'
+      note: KbNoteSummary
+      depth: number
+    }
+
+/** Return ancestor folder paths from shallowest to deepest (e.g. 'a/b/c' -> ['a', 'a/b', 'a/b/c']). */
+export function ancestorFolderPaths(folderPath: string): string[] {
+  const clean = folderPath.replace(/^\/+|\/+$/g, '')
+  if (!clean) return []
+  const parts = clean.split('/').filter(Boolean)
+  const out: string[] = []
+  for (let i = 0; i < parts.length; i += 1) {
+    out.push(parts.slice(0, i + 1).join('/'))
+  }
+  return out
+}
+
+/** Update expanded folder path set after renaming a folder (preserving descendant expansion state). */
+export function remapExpandedPathsAfterRename(
+  expanded: ReadonlySet<string>,
+  oldPath: string,
+  newPath: string,
+): Set<string> {
+  const next = new Set<string>()
+  const prefix = `${oldPath}/`
+  for (const p of expanded) {
+    if (p === oldPath) next.add(newPath)
+    else if (p.startsWith(prefix)) next.add(`${newPath}${p.slice(oldPath.length)}`)
+    else next.add(p)
+  }
+  return next
+}
+
+/** Remove a deleted folder and its descendants from the expanded folder set. */
+export function pruneExpandedPathsAfterDelete(
+  expanded: ReadonlySet<string>,
+  deletedPath: string,
+): Set<string> {
+  const next = new Set<string>()
+  const prefix = `${deletedPath}/`
+  for (const p of expanded) {
+    if (p === deletedPath || p.startsWith(prefix)) continue
+    next.add(p)
+  }
+  return next
+}
+
+/**
+ * Flatten folders and notes into an indented tree list according to `expandedPaths`.
+ * Folders appear before notes at each depth level; collapsed folders hide their descendants.
+ */
+export function flattenKbTree(
+  folders: KbFolder[],
+  notes: KbNoteSummary[],
+  expandedPaths: ReadonlySet<string>,
+  recursiveCounts?: Map<string, number>,
+): KbTreeRow[] {
+  const counts = recursiveCounts ?? buildRecursiveFolderCounts(folders, notes)
+  const folderPathSet = new Set(folders.map(f => f.path))
+
+  const foldersByParent = new Map<string, KbFolder[]>()
+  for (const f of folders) {
+    const parent = f.parentPath && folderPathSet.has(f.parentPath) ? f.parentPath : ''
+    const bucket = foldersByParent.get(parent)
+    if (bucket) bucket.push(f)
+    else foldersByParent.set(parent, [f])
+  }
+
+  const notesByFolder = new Map<string, KbNoteSummary[]>()
+  for (const n of notes) {
+    if (n.isDeleted) continue
+    const folder = n.folderPath && folderPathSet.has(n.folderPath) ? n.folderPath : ''
+    const bucket = notesByFolder.get(folder)
+    if (bucket) bucket.push(n)
+    else notesByFolder.set(folder, [n])
+  }
+
+  const out: KbTreeRow[] = []
+  const visited = new Set<string>()
+
+  const walk = (parentPath: string, depth: number) => {
+    const childFolders = sortFolders(foldersByParent.get(parentPath) ?? [])
+    for (const folder of childFolders) {
+      if (visited.has(folder.path)) continue
+      visited.add(folder.path)
+      const subFolders = foldersByParent.get(folder.path) ?? []
+      const directNotes = notesByFolder.get(folder.path) ?? []
+      const hasChildren = subFolders.length > 0 || directNotes.length > 0
+      const expanded = expandedPaths.has(folder.path)
+      out.push({
+        kind: 'folder',
+        folder,
+        depth,
+        expanded,
+        hasChildren,
+        totalNotes: counts.get(folder.path) ?? folder.noteCount,
+      })
+      if (expanded) {
+        walk(folder.path, depth + 1)
+      }
+    }
+
+    const childNotes = sortNotes(notesByFolder.get(parentPath) ?? [])
+    for (const note of childNotes) {
+      out.push({ kind: 'note', note, depth })
+    }
+  }
+
+  walk('', 0)
+  return out
+}
+
 /** Insert a markdown snippet at cursor position and return next text + caret offset. */
 export function insertMarkdownAt(
   source: string,
